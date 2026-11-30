@@ -1,0 +1,6 @@
+# Keep the existing CUDA Torch installation. Install this file first, then
+# uv pip install --python .venv/Scripts/python.exe --no-deps -e vendor/personaplex/moshi
+sentencepiece==0.2.0
+sphn==0.1.12
+einops==0.7.0
+accelerate==1.15.0

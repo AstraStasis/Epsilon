@@ -1,0 +1,37 @@
+# Python & tooling
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+
+# Secrets & personal local config (copy epsilon.example.json -> epsilon.json)
+secrets/
+.env
+*.env
+epsilon.json
+
+# Runtime state, logs & scratch output
+logs/
+generated/
+memory.json
+reminders.json
+conversation.json
+task_context.json
+*.tmp
+*.log
+
+# Downloaded models, voice clips & vendored dependencies
+models/
+vendor/
+
+# Local snapshots & internal handoff notes
+backups/
+EPSILON_AGENT_HANDOFF.md
+
+# OS files
+.DS_Store
+Thumbs.db
