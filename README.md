@@ -66,7 +66,7 @@ Edit `epsilon.json` if you want to pick a specific microphone (`--list-devices`)
 
 | Action | Voice / Gesture | Hotkey |
 | --- | --- | --- |
-| Wake from standby | *"Hey Jarvis"*, *"Hey Epsilon"*, *"Wake up"*, or **double-clap** | `Ctrl+Alt+Space` |
+| Wake from standby | *"Hey Epsilon"*, *"Wake up"*, or **double-clap** | `Ctrl+Alt+Space` |
 | Interrupt / cancel | Start speaking over a reply, or say *"stop"* | — |
 | Hide / show orb (stay awake) | *"Hide"* / *"Show yourself"* or **double-clap** | `Ctrl+Alt+H` |
 | Standby (unload models) | *"Go to sleep"* / *"Standby"* | `Ctrl+Alt+Space` |
