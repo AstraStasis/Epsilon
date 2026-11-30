@@ -1,6 +1,6 @@
-# Epsilon
+﻿# Epsilon
 
-A **100% local, interruptible Windows voice assistant** with a floating orb overlay, full desktop automation, local screen vision, and zero paid APIs.
+A **100% local, AI Assistant** full desktop automation, local screen vision, and zero paid APIs.
 
 Built around a lightweight standby supervisor (Vosk wake-word + double-clap detection) that spins up a disposable awake worker (Silero VAD v6 + Faster-Whisper + Ollama + Pocket-TTS / Kokoro / Piper) and unloads heavy models automatically when you put it to sleep.
 
@@ -80,18 +80,47 @@ Edit `epsilon.json` if you want to pick a specific microphone (`--list-devices`)
 
 ## Voices & Custom Voice Cloning
 
-Epsilon ships configured with **Kyutai Pocket-TTS** (`"tts_backend": "pocket"`) using the built-in British male voice **`"george"`** — it runs on CPU (`0 GB VRAM`), streams at 24 kHz, and works immediately with no login required.
+Epsilon ships with **Kyutai Pocket-TTS** (`"tts_backend": "pocket"`) using the built-in British male voice **`"george"`** — it runs on CPU (`0 GB VRAM`), streams at 24 kHz, and works out of the box with no login required.
 
-- **Built-in Pocket-TTS voices:** `george`, `charles`, `paul`, `peter_yearsley`, `stuart_bell`, `alba`, `javert`, `marius`, `jean` — set `"pocket_voice"` in `epsilon.json`.
-- **Kokoro-82M voices:** Set `"tts_backend": "kokoro"` and `"voice"` to e.g. `bm_george`, `bm_daniel`, or `af_heart`.
-- **Clone your own voice locally (Pocket-TTS):**
-  1. Accept the free terms on [huggingface.co/kyutai/pocket-tts](https://huggingface.co/kyutai/pocket-tts) and log in locally (`hf auth login`).
-  2. Place a clean **5–15 second mono WAV clip** (speech only, no background music) at `models/voices/my_voice.wav`.
-  3. Set `"pocket_voice": "models/voices/my_voice.wav"` in `epsilon.json` and run a quick test:
-     ```powershell
-     .\.venv\Scripts\python.exe tests\voice_preview.py pocket
-     ```
-     Epsilon automatically caches the encoded voice embedding as a `.pocket.safetensors` file next to your clip for fast startup.
+### Option 1: Pick a built-in voice (no login needed)
+- **Pocket-TTS** (`"tts_backend": "pocket"`): set `"pocket_voice"` in `epsilon.json` to any built-in voice: `george`, `charles`, `paul`, `peter_yearsley`, `stuart_bell`, `alba`, `javert`, `marius`, or `jean`.
+- **Kokoro-82M** (`"tts_backend": "kokoro"`): set `"voice"` to e.g. `bm_george` or `bm_daniel` (British male), `am_michael` (American male), or `af_heart` (American female).
+- **Piper ONNX** (`"tts_backend": "piper"`): install `piper-tts`, download any `.onnx` + `.onnx.json` voice model into `models/piper/`, and point `"piper_model"` to it.
+
+Preview any built-in voice before restarting:
+```powershell
+.\.venv\Scripts\python.exe tests\voice_preview.py pocket charles
+.\.venv\Scripts\python.exe tests\voice_preview.py kokoro bm_daniel
+```
+
+### Option 2: Clone your own custom voice with Hugging Face (Pocket-TTS)
+You can clone any voice locally from a short audio clip using Kyutai's gated Pocket-TTS weights:
+
+1. **Unlock the model on Hugging Face (free):**
+   - Sign in (or create a free account) at [huggingface.co](https://huggingface.co).
+   - Open [huggingface.co/kyutai/pocket-tts](https://huggingface.co/kyutai/pocket-tts) and click **Agree and access**.
+   - Create a **Read** access token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens).
+2. **Log in from your terminal:**
+   ```powershell
+   .\.venv\Scripts\hf.exe auth login
+   ```
+   Paste your Read token when prompted (it is stored locally in your Hugging Face cache, never in this repo).
+3. **Add your reference audio clip:**
+   - Prepare a clean **5–15 second clip** (`.wav`, `.mp3`, or `.flac`) of the target voice speaking steadily — no background music, laughter, or long pauses.
+   - Place it in `models/voices/`, for example `models/voices/my_voice.wav`.
+4. **Point `epsilon.json` to your clip and test it:**
+   ```json
+   "tts_backend": "pocket",
+   "pocket_voice": "models/voices/my_voice.wav",
+   "offline_models": false
+   ```
+   Run the preview once while online to download the cloning weights and play a sample:
+   ```powershell
+   .\.venv\Scripts\python.exe tests\voice_preview.py pocket
+   ```
+   Epsilon automatically saves a cached `my_voice.pocket.safetensors` file next to your clip for instant startup. After the preview succeeds, you can set `"offline_models": true` in `epsilon.json` and everything will run 100% offline.
+
+*(Note: Keep any personal or copyrighted voice clips inside `models/voices/` — that folder is git-ignored so they stay strictly on your PC.)*
 
 ---
 
