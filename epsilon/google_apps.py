@@ -125,6 +125,51 @@ def spoken_day(moment, today=None):
     return day.strftime("%A, %B ") + str(day.day)
 
 
+_TIME = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)(?=\W|$)|\b(\d{1,2}):(\d{2})\b|\b(noon|midnight)\b", re.I)
+_DAY = re.compile(r"\b(\d{4}-\d{2}-\d{2}|today|tomorrow|yesterday|(?:next |this )?(?:monday|tuesday|wednesday|"
+                  r"thursday|friday|saturday|sunday))\b", re.I)
+
+
+def _mentioned_time(text):
+    """(hour, minute) if the text names a clock time ('12pm', '3:30 pm', '15:00', 'noon'), else None."""
+    match = _TIME.search(str(text or ""))
+    if not match:
+        return None
+    if match.group(6):
+        return (12, 0) if match.group(6).lower() == "noon" else (0, 0)
+    if match.group(4):
+        return int(match.group(4)) % 24, int(match.group(5))
+    hour, minute, half = int(match.group(1)), int(match.group(2) or 0), match.group(3).lower()
+    if half.startswith("p") and hour < 12:
+        hour += 12
+    if half.startswith("a") and hour == 12:
+        hour = 0
+    return (hour, minute) if hour < 24 and minute < 60 else None
+
+
+def _mentioned_day(text, today=None):
+    match = _DAY.search(str(text or ""))
+    if not match:
+        return None
+    try:
+        return parse_day(match.group(1), today)
+    except ValueError:
+        return None
+
+
+def move_target(new_start, old_start=None, today=None):
+    """New start for a moved event. A bare time ('12pm') keeps the event's own date instead of jumping to today."""
+    text = str(new_start or "").strip()
+    has_day = bool(_DAY.search(text)) or bool(re.search(r"\d{4}-\d{2}-\d{2}", text))
+    if not has_day and isinstance(old_start, datetime):
+        clock = _mentioned_time(text)
+        if clock is None:
+            raise ValueError(f"I couldn't understand the time {text!r}.")
+        local = old_start.astimezone()
+        return datetime(local.year, local.month, local.day, clock[0], clock[1]).astimezone()
+    return parse_when(text, today)
+
+
 def _event_start(event):
     start = event.get("start", {})
     if "dateTime" in start:
@@ -224,29 +269,51 @@ class GoogleApps:
         words = [w for w in re.findall(r"[a-z0-9']+", text) if w not in {
             "the", "a", "an", "my", "that", "this", "it", "one", "event", "events", "schedule", "scheduled",
             "meeting", "appointment", "calendar", "thing", "at", "on", "for", "today", "tomorrow", "pm", "am",
-            "in", "of", "with", "called", "named"} and not re.fullmatch(r"\d{1,2}(?:pm|am)?", w)]
+            "in", "of", "with", "called", "named", "yesterday", "delete", "remove", "move", "cancel"}
+            and w not in WEEKDAYS and not re.fullmatch(r"\d{1,2}(?:pm|am)?|\d{4}|\d{1,2}:\d{2}", w)]
+        when_time, when_day = _mentioned_time(text), _mentioned_day(text)
+
+        def fits(start):
+            """Hard filter on a time or day the user mentioned ('the 12pm one', 'today's')."""
+            try:
+                moment = datetime.fromisoformat(str(start).replace("Z", "+00:00"))
+            except ValueError:
+                return when_time is None and when_day is None
+            if when_day is not None and moment.date() != when_day:
+                return False
+            if when_time is not None and (getattr(moment, "hour", None), getattr(moment, "minute", None)) != when_time:
+                return False
+            return True
+
         if listing:
             try:
                 return self._pick("google_events", ref, "event")
             except LookupError:
                 pass
-            # Word overlap with what was just listed/created ("game time" vs "Game time at 3pm today").
-            scored = [(sum(w in item["label"].lower() for w in words), item) for item in listing]
+            # Word overlap with what was just listed/created ("game time" vs "Game time at 3pm today"),
+            # limited to events at the time/day the user mentioned.
+            candidates = [item for item in listing if fits(item.get("start", ""))]
+            scored = [(sum(w in item["label"].lower() for w in words), item) for item in candidates]
             best = max((s for s, _ in scored), default=0)
             winners = [item for s, item in scored if best and s == best]
             if len(winners) == 1:
                 return winners[0]
-            if pointing or (not words and len(listing) == 1):
+            if not words and len(candidates) == 1 and (when_time or when_day or pointing):
+                return candidates[0]
+            if pointing and not (when_time or when_day) and len(listing) == 1:
                 return listing[-1]
         begin = _now() - timedelta(days=1)
         api = self._service("calendar", "v3").events()
         found = api.list(calendarId="primary", timeMin=begin.isoformat(), timeMax=(begin + timedelta(days=61)).isoformat(),
                          singleEvents=True, orderBy="startTime", maxResults=50).execute().get("items", [])
+        found = [e for e in found if fits(e.get("start", {}).get("dateTime") or e.get("start", {}).get("date", ""))]
         def score(event):
             title = (event.get("summary") or "").lower()
             return sum(w in title for w in words)
         best = max((score(e) for e in found), default=0)
         matches = [e for e in found if words and score(e) == best and best > 0]
+        if not matches and not words and (when_time or when_day):
+            matches = found  # "delete the 12pm one today": the time/day alone identifies it
         if not matches:
             raise LookupError("I couldn't find that event in your calendar. What's it called?")
         self.state["google_events"] = [{"id": e["id"], "label": e.get("summary") or "Untitled event",
@@ -358,7 +425,7 @@ class GoogleApps:
             if all_day:
                 raise ValueError("Moving all-day events isn't supported yet.")
             old_end = datetime.fromisoformat(current["end"]["dateTime"].replace("Z", "+00:00"))
-            begin = parse_when(new_start)
+            begin = move_target(new_start, old_start)
             patch = {"start": {"dateTime": begin.isoformat()},
                      "end": {"dateTime": (begin + (old_end - old_start)).isoformat()}}
             api.patch(calendarId="primary", eventId=chosen["id"], body=patch).execute()
@@ -543,8 +610,13 @@ class GoogleApps:
             return f"I'll reply to {chosen['from']} saying: {body[:160]}. Say confirm to send."
         if name == "calendar_move_event":
             chosen = self._find_event(args.get("event"))
-            begin = parse_when(args.get("new_start"))
-            return f"Move {chosen['label']} to {spoken_day(begin)} at {spoken_time(begin)}? Say confirm."
+            try:
+                old = datetime.fromisoformat(str(chosen.get("start", "")).replace("Z", "+00:00"))
+            except ValueError:
+                old = None
+            begin = move_target(args.get("new_start"), old)
+            frm = f" from {spoken_day(old)} at {spoken_time(old)}" if isinstance(old, datetime) else ""
+            return f"Move {chosen['label']}{frm} to {spoken_day(begin)} at {spoken_time(begin)}? Say confirm."
         if name == "calendar_delete_event":
             chosen = self._find_event(args.get("event"))
             return f"Delete {chosen['label']} from your calendar? Say confirm."

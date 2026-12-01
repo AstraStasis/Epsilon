@@ -197,6 +197,16 @@ class Speech:
         text = re.sub(r"[*#`_~]", "", str(text)).strip()
         if not text:
             return
+        # Bound each synthesis request even when a report has no punctuation.
+        # Keep words intact and cancellation/backpressure active between chunks.
+        if len(text) > 320:
+            import textwrap
+            for chunk in textwrap.wrap(text, width=320, break_long_words=False, break_on_hyphens=False):
+                if chunk == text:  # a single long token cannot be split at a word boundary
+                    break
+                self.enqueue_sentence(chunk, turn)
+            else:
+                return
         with self.lock:
             self.pending[turn] += 1
         try:

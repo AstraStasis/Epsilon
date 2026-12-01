@@ -35,3 +35,5 @@ EPSILON_AGENT_HANDOFF.md
 # OS files
 .DS_Store
 Thumbs.db
+memory.db
+episode_buffer.json

@@ -40,6 +40,20 @@ class SpeechTests(unittest.TestCase):
         speech.enqueue_sentence("New response")
         self.assertEqual(speech.text.get_nowait(), (2, "New response"))
 
+    def test_long_reports_are_chunked_without_losing_words(self):
+        speech = self.bare_speech()
+        speech.text = queue.Queue()
+        text = "A long memory report with many words " * 80
+        speech.enqueue_sentence(text, 1)
+        chunks = []
+        while not speech.text.empty():
+            turn, chunk = speech.text.get_nowait()
+            self.assertEqual(turn, 1)
+            self.assertLessEqual(len(chunk), 320)
+            chunks.append(chunk)
+        self.assertEqual(" ".join(chunks).split(), text.split())
+        self.assertEqual(speech.pending[1], len(chunks))
+
     def test_cancellation_releases_backpressured_producer(self):
         speech = self.bare_speech()
         q = queue.Queue(1)

@@ -39,8 +39,11 @@ def _load_memories() -> dict:
         return {}
     try:
         with open(MEMORY_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
+            data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("Saved memories must be a JSON object; existing data was preserved.")
+            return data
+    except FileNotFoundError:
         return {}
 
 
@@ -58,7 +61,10 @@ def remember_fact(fact: str) -> str:
     """Saves a fact, preference, or detail about the user into long-term memory."""
     mem = _load_memories()
     if fact not in mem.values():
-        key = f"fact_{len(mem)}"
+        index = len(mem)
+        while f"fact_{index}" in mem:
+            index += 1
+        key = f"fact_{index}"
         mem[key] = fact
         _save_memories(mem)
         return f"Remembered that {fact}."
@@ -906,14 +912,24 @@ def maximize_window() -> str:
 
 
 def scroll_page(direction: str = "down", distance: str = "medium") -> str:
-    """Scrolls the current page up or down."""
+    """Scrolls the current page up or down. distance: little, medium, page or all_the_way (top/bottom)."""
     dist_map = {"little": 4, "medium": 12, "page": 28, "all_the_way": 120}
-    clicks = dist_map.get(str(distance).lower(), 12)
-    sign = 1 if str(direction).lower() == "up" else -1
+    direction, distance = str(direction).lower(), str(distance).lower().replace(" ", "_")
+    to_end = direction in ("top", "bottom") or distance in ("all_the_way", "all", "top", "bottom", "end", "the_top", "the_bottom")
+    if direction == "top" or distance in ("top", "the_top"):
+        direction = "up"
+    elif direction == "bottom" or distance in ("bottom", "the_bottom", "end"):
+        direction = "down"
+    clicks = dist_map.get(distance, 12)
+    sign = 1 if direction == "up" else -1
     try:
         hwnd = _get_target_app_window()
         if hwnd:
             _force_foreground_window(hwnd)
+        if to_end:
+            # Home/End reach the true top/bottom in one step; wheel clicks often stop short on long pages.
+            pyautogui.hotkey("ctrl", "home" if direction == "up" else "end")
+            return f"Scrolled to the {'top' if direction == 'up' else 'bottom'}."
         for _ in range(clicks):
             pyautogui.scroll(sign * 100)
             time.sleep(0.015)

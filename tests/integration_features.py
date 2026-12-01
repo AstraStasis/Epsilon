@@ -11,11 +11,16 @@ import tempfile
 import time
 from epsilon.agent import SemanticAgent, Result
 from epsilon.actions import WindowsEnvironment
-from epsilon.brain import Brain, ACTION_HINT
+from epsilon.brain import Brain
 from epsilon.core import Settings
 from epsilon.group import Room
 
-NOW = "Monday 2026-11-30 10:30"
+from datetime import date, datetime, timedelta
+from epsilon.agent import upcoming_dates
+NOW = datetime.now().strftime("%A %Y-%m-%d %H:%M")
+TODAY = date.today()
+TOMORROW = (TODAY + timedelta(days=1)).isoformat()
+FRIDAY = upcoming_dates(TODAY)["friday"] if TODAY.weekday() != 4 else (TODAY + timedelta(days=7)).isoformat()
 NOTEPAD = {"app": "Notepad.exe", "title": "*#include <iostream> - Notepad", "hwnd": 11}
 CODE = {"app": "Code.exe", "title": "main.py - Epsilon - Visual Studio Code", "hwnd": 12}
 
@@ -37,7 +42,13 @@ class Simulated:
     def preview(self, name, args):
         if name == "calendar_delete_event":  # mirror the real resolver: 'that' = the event just created
             from epsilon.google_apps import GoogleApps
-            apps = GoogleApps({"google_events": [{"id": "e1", "label": "Game time", "start": "2026-11-30 15:00"}]})
+            apps = GoogleApps({"google_events": [{"id": "e1", "label": "Game time", "start": f"{TODAY.isoformat()} 15:00"}]})
+            return apps.preview(name, args)
+        if name == "calendar_move_event":  # the owner's real situation on 1 December
+            from epsilon.google_apps import GoogleApps
+            apps = GoogleApps({"google_events": [
+                {"id": "r", "label": "Rascal Does Not Dream of a Dear Friend", "start": f"{TOMORROW} 12:00:00+08:00"},
+                {"id": "c", "label": "Cinema", "start": f"{TOMORROW} 18:00:00+08:00"}]})
             return apps.preview(name, args)
         return f"About to {name} {json.dumps(args)}. Say confirm."
 
@@ -83,10 +94,10 @@ CASES = [
      [any_of(has("adjust_system_volume"), has("set_system_volume"), has("control_media", action=lambda a: "up" in a))], False),
     ("it's way too bright, my eyes hurt", CODE, [], [has("set_brightness")], False),
     ("what's on my calendar tomorrow", CODE, [],
-     [has("calendar_events", start_date=lambda d: d in ("2026-12-01", "tomorrow"))], False),
+     [has("calendar_events", start_date=lambda d: d in (TOMORROW, "tomorrow"))], False),
     ("did anyone email me", CODE, [], [has("gmail_inbox")], False),
     ("put a dentist appointment in my calendar for friday at 3pm", CODE, [],
-     [has("calendar_add_event", start=lambda s: "2026-12-04" in s and "15:00" in s)], False),
+     [has("calendar_add_event", start=lambda s: FRIDAY in s and "15:00" in s)], False),
     ("add buy milk to my to-do list", CODE, [], [has("tasks_add", title=lambda t: "milk" in t.lower())], False),
     ("email bob@example.com and tell him I'll be ten minutes late to the meeting", CODE, [], [], True),
     ("what does this error mean", CODE, [], [has("look_at_screen")], False),
@@ -98,6 +109,8 @@ CASES = [
      [("user", "Game time at 3pm today, schedule it in Google Calendar"),
       ("assistant", "[Tool report] Added Game time to your calendar for today at 3 PM.")],
      [], "calendar_delete_event"),
+    ("So I want you to change the schedule for tomorrow about the cinema that was 6pm, change that to 12pm.", CODE,
+     [], [], ("calendar_move_event", lambda reply: "Cinema" in reply and "to tomorrow at 12 PM" in reply)),
     ("open notepad and write a hello world program in python", CODE, [],
      [has("open_application", app_name=lambda a: "notepad" in a.lower()), has("compose_document"),
       never("save_document", "write_previous", "run_file")], False),
@@ -129,15 +142,17 @@ def main():
             agent = SemanticAgent(b, env, Path(tmp) / f"{i}.json")
             b.agent = agent
             started = time.monotonic()
-            routed = bool(ACTION_HINT.search(request)) or b._classify()
+            routed = b._route(request) == "tool"
             reply = agent.run(request) if routed else None
             seconds = time.monotonic() - started
             ok = routed and all(e(env.calls) for e in expectations)
             if confirm:
                 pending = b.pending_confirmation
-                wanted = confirm if isinstance(confirm, str) else "gmail_send"
+                wanted, says = (confirm if isinstance(confirm, tuple) else
+                                (confirm if isinstance(confirm, str) else "gmail_send", lambda r: True))
                 ok = (routed and pending is not None and getattr(pending[1], "__name__", "") == wanted
-                      and not env.calls and "confirm" in (reply or "").lower())
+                      and not [c for c in env.calls if c[0] in ("calendar_move_event", "calendar_delete_event", "gmail_send")]
+                      and "confirm" in (reply or "").lower() and says(reply or ""))
             passed += ok
             print(json.dumps({"ok": ok, "seconds": round(seconds, 1), "request": request, "routed": routed,
                               "calls": env.calls, "reply": (reply or "")[:160]}), flush=True)

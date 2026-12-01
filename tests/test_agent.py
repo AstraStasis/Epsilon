@@ -76,16 +76,36 @@ class AgentTests(unittest.TestCase):
         with patch.object(self.agent, "_json", return_value={"mode":"chat", "topic":"AI"}):
             self.assertIsNone(self.agent.run("explain AI"))
         self.assertEqual(self.env.calls, [])
+
+    def test_unrelated_tools_cannot_execute_even_when_planner_selects_them(self):
+        for request, tool in (("set an alarm at 10 pm", "set_system_volume"),
+                              ("retrieve my favorite color", "get_clipboard")):
+            called = Mock()
+            intent = {"mode": "action", "domains": ["system"], "goal": request, "topic": "",
+                      "steps": [{"tool": tool, "instruction": request}]}
+            with patch.object(self.env, "tools", return_value={tool: called}), \
+                    patch.object(self.agent, "interpret", return_value=intent):
+                self.agent.run(request)
+            called.assert_not_called()
     def test_document_save_verifies_and_never_overwrites(self):
         env = WindowsEnvironment(self.brain)
         env.agent = self.agent
         self.agent.state["artifact"] = "My exact text.\nSecond paragraph."
         for suffix in (".txt", ".docx"):
+            # A file Epsilon did not save is never overwritten.
+            foreign = Path(self.tmp.name)/("existing"+suffix)
+            foreign.write_bytes(b"keep")
+            self.assertFalse(env.save_document(str(foreign)).ok)
+            self.assertEqual(foreign.read_bytes(), b"keep")
+            # Epsilon's own file: saving again is a revision, and the previous version is kept as .prev.
             target = Path(self.tmp.name)/("sample"+suffix)
             self.assertTrue(env.save_document(str(target)).verified)
             before = target.read_bytes()
-            self.assertFalse(env.save_document(str(target)).ok)
-            self.assertEqual(target.read_bytes(), before)
+            self.agent.state["artifact"] = "Revised text."
+            result = env.save_document(str(target))
+            self.assertTrue(result.ok and result.message.startswith("Updated"))
+            self.assertEqual(target.with_name(target.name + ".prev").read_bytes(), before)
+            self.agent.state["artifact"] = "My exact text.\nSecond paragraph."
     def test_unknown_topic_cannot_be_searched_literally(self):
         env = WindowsEnvironment(self.brain)
         self.assertFalse(env.browser_search("this topic").ok)

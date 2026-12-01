@@ -63,6 +63,7 @@ class Settings:
     group_followup_seconds: float = 6.0
     call_audio_device: object = None  # speaker whose output is heard in call mode; null = Windows default
     ack_actions: bool = True         # say a short acknowledgement while slower actions are planned
+    home_country: str = ""           # ISO code for holiday questions; empty = the Windows region (e.g. PH)
 
     @classmethod
     def load(cls, path=None):
@@ -137,18 +138,25 @@ def normalize(text):
     return re.sub(r"[^\w\s]", "", text.lower()).strip()
 
 
-def _control_phrase(text, choices):
+_CANCEL = r"stop talking|stop|cancel(?: that)?|never\s?mind(?: that)?|wait|hold up|forget it|forget about (?:it|the dark mode)|enough"
+_SLEEP = r"go to sleep|sleep mode|sleep|(?:go )?stand\s?by|power down|goodbye|good night|go offline"
+
+
+def _control_phrase(text, choices, lead=""):
     words = " ".join(re.findall(r"\w+", text.lower()))
-    prefix = r"(?:(?:ok|okay|hey|epsilon|jarvis|please)\s+)*"
-    return bool(re.fullmatch(prefix + rf"({choices})(?:\s+\1)*(?:\s+please)?", words))
+    # Polite or cancelling lead-ins ("okay", "forget it, stand by") and trailing softeners ("for now").
+    prefix = r"(?:(?:oh|yeah|could you|can you|you don t have to do that|just|ok|okay|hey|epsilon|jarvis|please|alright|all right|right|thanks|thank you|" + lead + r")\s+)*"
+    suffix = r"(?:\s+(?:please|now|for now|for a bit|for a while|for a moment|then|thanks|thank you|sir))*"
+    return bool(re.fullmatch(prefix + rf"({choices})(?:\s+\1)*" + suffix, words))
 
 
 def is_sleep(text):
-    return _control_phrase(text, r"go to sleep|sleep mode|sleep|stand\s?by|power down|goodbye|good night|go offline")
+    # "Forget it. Stand by." is one standby request, not a cancel followed by a new task.
+    return _control_phrase(text, _SLEEP, lead=_CANCEL)
 
 
 def is_stop(text):
-    return _control_phrase(text, r"stop talking|stop|cancel|never mind|nevermind|wait")
+    return _control_phrase(text, _CANCEL)
 
 
 def _strip_name(text):

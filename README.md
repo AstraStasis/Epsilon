@@ -14,6 +14,29 @@ Built around a lightweight standby supervisor (Vosk wake-word + double-clap dete
 - **Multiple local TTS engines:** **Kyutai Pocket-TTS** (CPU streaming + optional zero-shot voice cloning), **Kokoro-82M**, or **Piper**.
 - **Group & call mode:** Say *"group mode on"* (only responds when addressed by name) or *"join the call"* (listens to Discord/Zoom via Windows loopback; remote voices are conversation-only and cannot trigger PC actions).
 - **Optional Google integration:** Voice control for Google Calendar, Gmail, and Tasks (destructive actions like sending/deleting always require spoken confirmation).
+- **Fact-checked answers:** Questions about the world ("who sang Lemon?", "is today a holiday?") are looked up in Wikipedia, web results and public-holiday data, answered only from what the sources say, and every name, title, date and number is checked against them before Epsilon speaks. If nothing supports an answer, it says so instead of guessing. Ask *"source?"* to hear where an answer came from.
+- **Long-term memory:** Remembers verified facts (with their sources), summaries of older conversations, and things you tell it about yourself — all in a local `memory.db`.
+
+---
+
+## Fact-Checked Answers & Long-Term Memory
+
+Small local models sound confident even when they are wrong. Epsilon therefore routes each request three ways: **PC actions**, **checked facts**, or **conversation** (opinions, jokes, advice and creative writing stay instant).
+
+For a factual question:
+1. *"Let me check, sir."* plays immediately, while the lookup runs (it starts in parallel with routing, so it is often already finished).
+2. Wikipedia, DuckDuckGo results and — for holidays — the [Nager.Date](https://date.nager.at) public-holiday data for your Windows region are read in parallel (about 1–2 s). Result pages are read only if the first pass isn't enough.
+3. The local model answers **only from those sources**; a checker then removes any sentence whose names, titles, dates or numbers don't appear in them (and catches an actor given as a character). Unsupported → a short *"I couldn't verify that"*.
+4. Verified answers are stored in long-term memory with their sources, so asking again is answered in about a second without going online. Time-sensitive facts expire after a day.
+
+| Say | What happens |
+| --- | --- |
+| *"Source?"* / *"Where did you get that?"* | Names the sources; *"open the source"* opens the page |
+| *"That's wrong"* | The old claim is marked wrong, forgotten, and re-checked with fresh sources |
+| *"Remember that …"* / *"Forget that …"* | Stores / removes a fact about you |
+| *"What do you remember about me?"* | Lists what Epsilon has stored |
+
+Only the public search words leave your PC — never your conversation, email, screen or overheard speech. Expect 2–4 s for a first-time factual answer. This reduces made-up answers substantially but cannot guarantee every answer is right; sources can be wrong too.
 
 ---
 
@@ -153,6 +176,7 @@ See [setup_personaplex.py](setup_personaplex.py) and `requirements-personaplex.t
 | `audio_mode` | `"headphones"` (default) or `"speakers"` |
 | `clap_wake` / `clap_min_peak` | Toggle/tune double-clap wake |
 | `offline_models` | Set `true` after first run to skip Hugging Face network checks |
+| `home_country` | Two-letter country code for holiday questions (default: your Windows region) |
 
 ---
 
@@ -173,6 +197,11 @@ See [setup_personaplex.py](setup_personaplex.py) and `requirements-personaplex.t
 
 # Run unit tests
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p test_*.py -v
+
+# Real local model, no actions performed: routing, planning, and live fact-checking replays
+.\.venv\Scripts\python.exe tests\integration_routing.py
+.\.venv\Scripts\python.exe tests\integration_features.py
+.\.venv\Scripts\python.exe tests\integration_facts.py
 ```
 
-Logs and local state (`logs/epsilon.log`, `conversation.json`, `memory.json`, `reminders.json`, `secrets/`) stay strictly on your machine and are excluded from Git.
+Logs and local state (`logs/epsilon.log`, `conversation.json`, `memory.json`, `memory.db`, `reminders.json`, `secrets/`) stay strictly on your machine and are excluded from Git.

@@ -443,8 +443,16 @@ class Supervisor:
             if not self.segmenter.active:
                 self._state("idle")
             return
+        if kind == "speaking" and not value and turn == getattr(self, "speaking_turn", None) and turn != current(self.epoch):
+            # The reply that started speaking has ended (often because a newer turn cancelled it). Dropping
+            # this stale event used to leave `speaking` stuck on, which muted call listening for good.
+            self.speaking = False
+            self.speaking_until = time.monotonic() + 0.5
+            return
         if turn != current(self.epoch):
             return
+        if kind == "speaking" and value:
+            self.speaking_turn = turn
         if kind == "volume":
             self.current_volume = value
         elif kind == "speaking":
