@@ -230,8 +230,16 @@ def holiday_source(country, day, timeout=3.0):
         return None
     with _client(timeout) as client:
         items = client.get(f"https://date.nager.at/api/v3/PublicHolidays/{day.year}/{country}").json()
+        try:  # the country's name, so an answer saying "the Philippines" is supported by the evidence
+            info = client.get(f"https://date.nager.at/api/v3/CountryInfo/{country}").json()
+            name = info.get("commonName") or ""
+        except Exception:
+            name = ""
     if not isinstance(items, list):
         return None
+    code = country
+    if name:
+        country = f"{name} ({code})"
     on_day = [h for h in items if h.get("date") == day.isoformat()]
     nearby = [h for h in items if 0 < abs((date.fromisoformat(h["date"]) - day).days) <= 7]
     def describe(h):
@@ -242,7 +250,7 @@ def holiday_source(country, day, timeout=3.0):
     if nearby:
         lines.append("Nearby public holidays: " + "; ".join(describe(h) for h in nearby))
     return Source("Nager.Date public holiday data", f"Public holidays {day.year} ({country})",
-                  f"https://date.nager.at/PublicHoliday/Country/{country}/{day.year}", "\n".join(lines), time.time(),
+                  f"https://date.nager.at/PublicHoliday/Country/{code}/{day.year}", "\n".join(lines), time.time(),
                   "holiday")
 
 
@@ -393,12 +401,16 @@ def role_conflicts(answer, evidence, question):
 
 
 def abstain_text(subject, problems, had_sources):
+    # Only a short name reads naturally here ("about Zorvaxa Quintellion"), never a whole question.
+    if subject and (len(subject.split()) > 5 or re.search(r"[?]|^(?:was|is|are|who|what|when|where|how|did|do)\b",
+                                                          subject.strip(), re.I)):
+        subject = ""
     if not had_sources and any(p in ("timeout",) or p.startswith(("search", "wikipedia")) for p in problems):
-        return "I couldn't reach my sources just now, sir, so I'd rather not guess."
+        return "I couldn't reach my sources just now, so I'd rather not guess."
     if not had_sources:
-        return f"I couldn't find a reliable source about {subject or 'that'}, sir, so I'd rather not guess."
-    return (f"I couldn't verify that from the sources I found{' about ' + subject if subject else ''}, sir. "
-            "If you can tell me a little more, I'll check again.")
+        return f"I couldn't find a reliable source about {subject or 'that'}, so I'd rather not guess."
+    return (f"I couldn't confirm that{' about ' + subject if subject else ''} from the sources I found. "
+            "If you tell me a little more, I'll check again.")
 
 
 def as_dict(source):

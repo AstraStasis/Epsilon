@@ -16,7 +16,34 @@ def always_heard(text):
             or said in {"are you there", "you there", "can you hear me", "are you listening", "hello"})
 
 
+class SpeechFragments:
+    """Retain recognized clauses while another capture is in progress, never execute stale clauses."""
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.parts = []
+        self.epoch = None
+        self.started = 0
+
+    def add(self, text, epoch, now=None):
+        now = time.monotonic() if now is None else now
+        if self.epoch != epoch or now - self.started > 45:
+            self.clear()
+            self.epoch, self.started = epoch, now
+        if text and text.lower() not in {"[music]", "[silence]", "(music)"}:
+            self.parts.append(text)
+            self.parts = self.parts[-8:]
+
+    def take(self, text, epoch):
+        self.add(text, epoch)
+        combined = " ".join(self.parts)
+        self.clear()
+        return combined
+
+
 def run_worker(config_data, commands, events, epoch, capture_id, playback_paused):
+    startup_started = time.monotonic()
     config = Settings(**config_data)
     if config.voice_backend == "personaplex":
         from .personaplex import run_personaplex
@@ -44,6 +71,7 @@ def run_worker(config_data, commands, events, epoch, capture_id, playback_paused
                                                    headers={"Content-Type": "application/json"})
                 with urllib.request.urlopen(request, timeout=60) as response:
                     response.read()
+                emit("metric", current(epoch), {"brain_ready_ms": round((time.monotonic() - startup_started) * 1000)})
             except Exception as exc:
                 emit("error", current(epoch), f"Language model preload: {exc}")
         warmer = threading.Thread(target=preload, daemon=True)
@@ -54,6 +82,7 @@ def run_worker(config_data, commands, events, epoch, capture_id, playback_paused
         def load_recognizer():
             try:
                 rec_box["value"] = Recognizer(config)
+                emit("metric", current(epoch), {"stt_ready_ms": round((time.monotonic() - startup_started) * 1000)})
             except Exception as exc:
                 rec_box["error"] = exc
         rec_thread = threading.Thread(target=load_recognizer, daemon=True)
@@ -132,7 +161,8 @@ def run_worker(config_data, commands, events, epoch, capture_id, playback_paused
         thread.start()
         # Ollama preload finishes in the background so speech & listening are ready immediately.
         emit("ready", current(epoch), True)
-        speech.enqueue_sentence("Systems online, sir. At your service.", current(epoch))
+        if config.wake_ack == "brief" and not playback_paused.is_set() and commands.empty():
+            speech.enqueue_sentence("Yes, sir?", current(epoch))
         from .brain import WARM_PHRASES
         speech.warm(WARM_PHRASES)
         room = brain.room
@@ -140,6 +170,7 @@ def run_worker(config_data, commands, events, epoch, capture_id, playback_paused
         was_speaking = False
         import re
         incomplete = None
+        fragments = SpeechFragments()
         next_suggestion = 0
         while not stopped.is_set():
             if incomplete and time.monotonic() >= incomplete[0] and not playback_paused.is_set():
@@ -179,21 +210,25 @@ def run_worker(config_data, commands, events, epoch, capture_id, playback_paused
             if kind == "group":
                 room.enabled = bool(payload)
                 continue
-            if kind == "audio" and turn != current(capture_id):
-                continue
             if kind != "audio" and turn != current(epoch):
                 continue
+            if kind == "text":
+                fragments.clear()
             if kind == "say":
                 speech.enqueue_sentence(payload, turn)
                 continue
             if kind == "audio":
                 candidate = turn
+                recognition_epoch = payload.get("epoch") if isinstance(payload, dict) else current(epoch)
+                payload = payload["pcm"] if isinstance(payload, dict) else payload
+                if recognition_epoch != current(epoch):
+                    continue  # A typed request/standby already superseded this queued audio.
                 started = time.monotonic()
                 duration_ms = len(payload) // 32
                 emit("state", current(epoch), "thinking")
                 try:
                     payload = recognizer.transcribe(payload)
-                    check(capture_id, candidate)
+                    check(epoch, recognition_epoch)
                 except Cancelled:
                     continue
                 except Exception as exc:
@@ -205,9 +240,18 @@ def run_worker(config_data, commands, events, epoch, capture_id, playback_paused
                     continue
                 emit("metric", current(epoch), {"transcription_ms": round((time.monotonic()-started)*1000),
                                                 "audio_ms": duration_ms, "candidate": candidate, "recognized": bool(payload)})
+                if candidate != current(capture_id):
+                    fragments.add(desktop._normalize_stt_text(str(payload)).strip(), recognition_epoch)
+                    emit("metric", current(epoch), {"retained_speech_fragment": candidate})
+                    continue
             if kind not in ("audio", "text"):
                 continue
             text = desktop._normalize_stt_text(str(payload)).strip()
+            if kind == "audio":
+                if is_stop(text) or is_sleep(text):
+                    fragments.clear()
+                else:
+                    text = fragments.take(text, current(epoch))
             # Short conversational replies ("yes", "thanks", "goodbye") are legitimate.
             # Acoustic confidence filtering belongs in recognition, not a word blacklist.
             if not text or text.lower() in {"[music]", "[silence]", "(music)"}:
@@ -243,6 +287,7 @@ def run_worker(config_data, commands, events, epoch, capture_id, playback_paused
                 try:
                     turn = finish_capture(capture_id, candidate, playback_paused, epoch)
                 except Cancelled:
+                    fragments.add(text, recognition_epoch)
                     continue
             if room.enabled:
                 room.add("mic", text)
@@ -260,7 +305,8 @@ def run_worker(config_data, commands, events, epoch, capture_id, playback_paused
                     if incomplete and kind == "audio" and turn == incomplete[1] + 1:
                         text = incomplete[2].rstrip(" .") + " " + text
                     incomplete = None
-                    if kind == "audio" and re.search(r"\b(?:i (?:want|wanted|need) to(?: add)?|and then|in order to)[ .]*$", text, re.I):
+                    if kind == "audio" and (re.fullmatch(r"(?:okay|ok|well|so|and|but|um|uh)(?:[ ,]+(?:okay|ok|well|so|and|but|um|uh))*[ .!?]*", text, re.I)
+                            or re.search(r"\b(?:i (?:want|wanted|need) to(?: add)?|and then|in order to)[ .]*$", text, re.I)):
                         incomplete = (time.monotonic() + 2.2, turn, text)
                     else:
                         put_latest(jobs, (turn, text, "mic"))

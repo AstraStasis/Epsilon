@@ -54,12 +54,20 @@ def _save_memories(data: dict):
 
 def get_all_memories() -> list[str]:
     mem = _load_memories()
-    return [str(fact) for fact in mem.values()]
+    from .memory import current_facts
+    return current_facts([str(fact) for fact in reversed(list(mem.values()))])
 
 
 def remember_fact(fact: str) -> str:
     """Saves a fact, preference, or detail about the user into long-term memory."""
     mem = _load_memories()
+    for key, value in list(mem.items()):
+        if value == fact:
+            # An explicit reaffirmation is newer than a different old preference.
+            mem.pop(key)
+            mem[key] = value
+            _save_memories(mem)
+            return f"Remembered that {fact}."
     if fact not in mem.values():
         index = len(mem)
         while f"fact_{index}" in mem:
@@ -168,6 +176,10 @@ APP_SEARCH_SPECS = {
     "notepad": {"titles": ["notepad", "untitled"], "classes": ["Notepad"], "exes": ["notepad.exe"]},
     "note pad": {"titles": ["notepad", "untitled"], "classes": ["Notepad"], "exes": ["notepad.exe"]},
     "spotify": {"titles": ["spotify"], "classes": [], "exes": ["spotify.exe"]},
+    # Opera GX runs as opera.exe and titles its windows "<page> - Opera".
+    "opera": {"titles": [" - opera"], "classes": [], "exes": ["opera.exe"]},
+    "opera gx": {"titles": [" - opera"], "classes": [], "exes": ["opera.exe"]},
+    "opera browser": {"titles": [" - opera"], "classes": [], "exes": ["opera.exe"]},
     "chrome": {"titles": ["google chrome", "chrome"], "classes": [], "exes": ["chrome.exe"]},
     "google chrome": {"titles": ["google chrome", "chrome"], "classes": [], "exes": ["chrome.exe"]},
     "edge": {"titles": ["edge"], "classes": [], "exes": ["msedge.exe"]},
@@ -202,6 +214,53 @@ IGNORED_WINDOW_TITLES = {
 }
 
 
+def _open_app_names():
+    """Friendly names of apps that currently have a window: 'spotify', 'opera', 'discord'..."""
+    names = set()
+    try:
+        import win32gui, win32process
+
+        def collect(hwnd, _):
+            if not win32gui.IsWindowVisible(hwnd) or not win32gui.GetWindowText(hwnd):
+                return True
+            try:
+                _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                exe = (psutil.Process(pid).name() or "").lower().removesuffix(".exe")
+                if exe and exe not in ("explorer", "applicationframehost", "textinputhost", "python", "pythonw"):
+                    names.add(exe)
+            except Exception:
+                pass
+            return True
+        win32gui.EnumWindows(collect, None)
+    except Exception:
+        pass
+    return names
+
+
+def resolve_app_name(app_name: str) -> str:
+    """Maps a misheard or loose app name to a known one ('OperaJax'/'OpenRGX' -> 'opera gx',
+    'spotifi' -> 'spotify'). Apps with an open window are preferred. Unknown names pass through."""
+    from difflib import SequenceMatcher
+    clean = re.sub(r"^(?:the|my|a|an)\s+|\s+(?:app|application|program|window|browser|for me|please)$", "",
+                   str(app_name or "").lower().strip(" .,!?")).strip()
+    if not clean or clean in WINDOWS_APPS or clean in APP_SEARCH_SPECS or clean in WEB_SHORTCUTS:
+        return clean
+    squash = lambda s: re.sub(r"[^a-z0-9]", "", s.lower())
+    target = squash(clean)
+    open_now = _open_app_names()
+    from .understanding import phonetic
+    sound = phonetic(clean)
+    best, best_score = clean, 0.0
+    for known in set(WINDOWS_APPS) | set(APP_SEARCH_SPECS) | open_now:
+        score = SequenceMatcher(None, target, squash(known)).ratio()
+        if len(sound) >= 3 and len(phonetic(known)) >= 3:  # 'Oprah Jicks' sounds like 'Opera GX'
+            score = max(score, SequenceMatcher(None, sound, phonetic(known)).ratio() - 0.02)
+        score += 0.05 if known in open_now else 0
+        if score > best_score:
+            best, best_score = known, score
+    return best if best_score >= 0.78 else clean
+
+
 def _find_app_window(app_name: str) -> tuple[int | None, str]:
     """
     Finds a visible top-level window matching `app_name` by checking:
@@ -231,7 +290,9 @@ def _find_app_window(app_name: str) -> tuple[int | None, str]:
             try:
                 rect = win32gui.GetWindowRect(hwnd)
                 w, h = rect[2] - rect[0], rect[3] - rect[1]
-                if w < 80 or h < 60:
+                # Minimized windows are parked as a ~160x28 strip; they are real app windows
+                # ("pull up Spotify" while it is minimized), so only filter tiny non-minimized ones.
+                if (w < 80 or h < 60) and not win32gui.IsIconic(hwnd):
                     return True
             except Exception:
                 pass
@@ -638,6 +699,13 @@ def open_application(app_name: str) -> str:
         webbrowser.open(WEB_SHORTCUTS[clean])
         return f"Opened {clean.title()} in your browser."
 
+    # 1b. Already running (even minimized): bring that window back instead of launching a second copy.
+    clean = resolve_app_name(clean)
+    if not re.search(r"\bnew (?:window|instance)\b", str(app_name).lower()):
+        hwnd, title = _find_app_window(clean)
+        if hwnd and _force_foreground_window(hwnd):
+            return f"Brought {title or clean.title()} to the front."
+
     # 2. Direct OS launch via WINDOWS_APPS registry
     target = WINDOWS_APPS.get(clean)
     if target:
@@ -732,8 +800,10 @@ def close_all_windows() -> str:
 
 
 def switch_to_app(app_name: str) -> str:
-    """Switches to an already open application window by name and brings it to the foreground."""
+    """Switches to an already open application window by name and brings it to the foreground (restores a minimized one)."""
     hwnd, found_title = _find_app_window(app_name)
+    if not hwnd:
+        hwnd, found_title = _find_app_window(resolve_app_name(app_name))
     if hwnd:
         _force_foreground_window(hwnd)
         return f"Switched to {found_title}."
@@ -813,8 +883,16 @@ async def _media_session_action(action, app):
         return "No media session available for " + (app or "the current player") + "."
     def state():
         return session.get_playback_info().playback_status.name.lower()
+    async def track():
+        try:
+            props = await session.try_get_media_properties_async()
+            if props.title:
+                return f" {props.title}" + (f" by {props.artist}" if props.artist else "")
+        except Exception:
+            pass
+        return ""
     if action == "status":
-        return f"{app or 'The active player'} is {state()}."
+        return f"{app or 'The active player'} is {state()}{(':' + await track()) if state() == 'playing' else '.'}".rstrip(":")
     target = "playing" if action == "play" else "paused"
     if state() != target:
         accepted = await (session.try_play_async() if action == "play" else session.try_pause_async())
@@ -825,8 +903,58 @@ async def _media_session_action(action, app):
                 break
             await asyncio.sleep(0.1)
     if state() == target:
+        if target == "playing":
+            now = (await track()).strip()
+            if now:
+                return f"Playing {now}."
         return f"{app or 'The active player'} is {target}."
     return "Media control failed: playback state did not change."
+
+
+async def _now_playing_async():
+    from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as Manager
+    manager = await Manager.request_async()
+    session = manager.get_current_session()
+    if session is None:
+        return None
+    props = await session.try_get_media_properties_async()
+    source = (session.source_app_user_model_id or "").lower()
+    known = [("spotify", "Spotify"), ("operagx", "Opera GX"), ("opera", "Opera"), ("chrome", "Chrome"),
+             ("msedge", "Edge"), ("firefox", "Firefox"), ("brave", "Brave"), ("vlc", "VLC"),
+             ("zunemusic", "Media Player"), ("discord", "Discord")]
+    app = next((label for key, label in known if key in source.replace(" ", "")), "")
+    if not app:
+        app = re.sub(r"\.exe$", "", re.split(r"[!\\]", source)[-1], flags=re.I).split(".")[0].title()
+    return {"app": app, "title": props.title or "", "artist": props.artist or "",
+            "album": props.album_title or "", "status": session.get_playback_info().playback_status.name.lower()}
+
+
+def now_playing() -> dict | None:
+    """Track, artist, player and state of the current Windows media session (read-only), or None."""
+    import asyncio
+    import threading
+    box = {}
+    def run():  # its own thread: the caller may already be inside an event loop
+        try:
+            box["value"] = asyncio.run(asyncio.wait_for(_now_playing_async(), timeout=1.5))
+        except Exception:
+            box["value"] = None
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(2.0)
+    return box.get("value")
+
+
+def describe_now_playing() -> str:
+    """Says what music is playing right now, from the media session (title, artist, player)."""
+    info = now_playing()
+    if not info or not info.get("title"):
+        return "I can't see any media playing right now."
+    who = f" by {info['artist']}" if info.get("artist") else ""
+    where = f" on {info['app']}" if info.get("app") else ""
+    if info.get("status") == "playing":
+        return f"That's {info['title']}{who}{where}."
+    return f"{info['title']}{who} is {info.get('status') or 'loaded'}{where}."
 
 
 def control_media(action: str, app: str = "") -> str:
@@ -1480,6 +1608,7 @@ def play_on_spotify(query: str = "") -> str:
 
 
 AVAILABLE_TOOLS = {
+    "now_playing": describe_now_playing,
     "open_application": open_application,
     "close_application": close_application,
     "close_all_windows": close_all_windows,

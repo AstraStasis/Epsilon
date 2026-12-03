@@ -5,6 +5,27 @@ from epsilon.runtime import Supervisor
 
 
 class WakeTests(unittest.TestCase):
+    def test_speaker_playback_and_echo_tail_never_create_capture(self):
+        from unittest.mock import Mock, patch
+        runtime = Supervisor(Settings(audio_mode="speakers"))
+        runtime.mode = "awake"
+        runtime.commands = queue.Queue()
+        runtime._vad = Mock()
+        runtime._vad.is_speech.return_value = True
+        voice = b"\x00\x60" * 480
+        with patch("epsilon.runtime.time.monotonic", return_value=10):
+            for speaking, tail in ((True, 0), (False, 11)):
+                runtime.speaking, runtime.speaking_until = speaking, tail
+                for _ in range(30):
+                    runtime._audio(voice)
+                self.assertFalse(runtime.segmenter.active)
+                self.assertFalse(runtime.playback_paused.is_set())
+                self.assertEqual(runtime.capture_id.value, 0)
+        self.assertTrue(runtime.commands.empty())
+
+    def test_silent_wake_is_default_and_ack_is_validated(self):
+        self.assertEqual(Settings().wake_ack, "silent")
+
     def test_wake_prefix_and_command_audio_survive_loading(self):
         runtime = Supervisor(Settings())
         class FakeWake:
@@ -28,6 +49,8 @@ class WakeTests(unittest.TestCase):
         for _ in range(20):
             runtime._audio(b"\x00"*960)
         kind, turn, audio = runtime.commands.get_nowait()
+        self.assertEqual(audio["epoch"], runtime.epoch.value)
+        audio = audio["pcm"]
         self.assertEqual(kind, "audio")
         self.assertEqual(turn, 1)
         self.assertEqual(runtime.epoch.value, 1)

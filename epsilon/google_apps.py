@@ -445,7 +445,8 @@ class GoogleApps:
     def gmail_inbox(self, query: str = "is:unread in:inbox", max_results: int = 5):
         """List NEW/unread inbox emails (default). To find a specific email, use gmail_search instead."""
         def run():
-            return self._list_messages(query or "is:unread in:inbox", max_results, unread_listing=True)
+            effective = query or "is:unread in:inbox"
+            return self._list_messages(effective, max_results, unread_listing="is:unread" in effective)
         return self._run(run)
 
     def gmail_search(self, keywords: str, max_results: int = 5):
@@ -453,7 +454,8 @@ class GoogleApps:
         def run():
             query = clean_query(keywords)
             if not query:
-                raise ValueError("What should I search your email for?")
+                # "Check my email" with nothing to search for means: what's new in the inbox.
+                return self._list_messages("is:unread in:inbox", max_results, unread_listing=True)
             result = self._list_messages(query, max_results)
             if not result.data.get("messages"):
                 loose = re.sub(r"\b(?:is:\w+|in:\w+|label:\S+|has:\w+)\s*", "", query)

@@ -142,8 +142,11 @@ def main():
             agent = SemanticAgent(b, env, Path(tmp) / f"{i}.json")
             b.agent = agent
             started = time.monotonic()
+            b._snap, b._offer, b._last_said = None, None, ""  # each case is a fresh turn with its own situation
             routed = b._route(request) == "tool"
-            reply = agent.run(request) if routed else None
+            # As in production: the planner gets the understood request, guards also see the original words.
+            resolved = (getattr(b, "_understood", None) or {}).get("request") or request
+            reply = (agent.run(resolved, original=request) if resolved != request else agent.run(request)) if routed else None
             seconds = time.monotonic() - started
             ok = routed and all(e(env.calls) for e in expectations)
             if confirm:
@@ -155,7 +158,8 @@ def main():
                       and "confirm" in (reply or "").lower() and says(reply or ""))
             passed += ok
             print(json.dumps({"ok": ok, "seconds": round(seconds, 1), "request": request, "routed": routed,
-                              "calls": env.calls, "reply": (reply or "")[:160]}), flush=True)
+                              "understood": resolved if routed else "", "calls": env.calls,
+                              "reply": (reply or "")[:160]}), flush=True)
     print(f"{passed}/{len(selected)} passed")
     raise SystemExit(0 if passed == len(selected) else 1)
 

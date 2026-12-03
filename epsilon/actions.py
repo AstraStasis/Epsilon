@@ -402,12 +402,18 @@ class WindowsEnvironment:
         before = self._editor_text()
         if before is None:
             return Result(False, "I couldn't verify an editable document in that window, so I stopped before pasting.")
+        previous = self.agent.state.get("last_written_text")
+        if (previous is not None and before == previous
+                and self.agent.state.get("last_written_hwnd") == hwnd):
+            desktop.pyautogui.hotkey("ctrl", "a")
         self.paste(content)
         time.sleep(0.2)
         after = self._editor_text()
         normalize = lambda s: re.sub(r"\s+", " ", s or "").strip()
         ok = bool(normalize(content)) and normalize(content) in normalize(after)
         self.agent.state["last_written_hwnd"] = hwnd
+        if ok:
+            self.agent.state["last_written_text"] = after
         return Result(ok, f"Wrote the text in {label}." if ok else "I pasted the text but couldn't verify it in the document.", ok,
                       {"window": self.window(hwnd), "characters": len(content)})
 
@@ -828,13 +834,15 @@ class WindowsEnvironment:
         failed = bool(re.search(r"\b(failed|couldn't|cannot|can't|not found|no running|not installed|error|please specify|already exists)\b", text, re.I))
         if name in {"open_application", "switch_to_app"} and not failed:
             candidate, _ = desktop._find_app_window(args.get("app_name", ""))
+            if not candidate:  # a misheard name ("OpenRGX") was resolved to a real app before opening
+                candidate, _ = desktop._find_app_window(desktop.resolve_app_name(args.get("app_name", "")))
             if not candidate:
                 return Result(False, "I couldn't verify that the requested app opened, so I stopped.")
             self.hwnd = candidate
             return Result(True, text, True, {"window": self.window(candidate)})
         if self.brain.pending_confirmation:
             return Result(False, text)
-        if name in {"get_time", "get_date", "get_battery_status", "get_disk_space", "get_ip_address", "calculate",
+        if name in {"get_time", "get_date", "now_playing", "get_battery_status", "get_disk_space", "get_ip_address", "calculate",
                     "set_system_volume", "adjust_system_volume"}:
             return Result(not failed, text, not failed)
         return Result(not failed, text, False)

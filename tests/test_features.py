@@ -228,14 +228,16 @@ class BrainRoutingTests(unittest.TestCase):
                 patch.object(b, "_llm_try_dispatch_tool") as planner:
             b.process("how are you", 1)
         planner.assert_not_called()
-        self.assertEqual(model.call_args_list[0].kwargs["limit"], 12)  # the classifier is a tiny call
+        # The understanding call is small and schema-constrained (route + standalone rewrite).
+        self.assertLessEqual(model.call_args_list[0].kwargs["limit"], 90)
+        self.assertIn("route", model.call_args_list[0].kwargs["format"]["properties"])
         self.assertEqual(" ".join(b.tts.messages), "Very well, sir. Quite so.")
         b.tts.messages.clear()
         with patch.object(b, "_tokens", return_value=iter(['{"needs_tool": true}'])), \
                 patch.object(b, "_llm_try_dispatch_tool", return_value="Brightness set to 40 percent.") as planner:
             b.process("my eyes hurt from this glare", 1)
         planner.assert_called_once()
-        self.assertEqual(b.tts.messages, ["On it, sir.", "Brightness set to 40 percent."])
+        self.assertEqual(b.tts.messages, ["Brightness set to 40 percent."])
 
     def test_classifier_failure_falls_back_to_chat(self):
         b = self.brain

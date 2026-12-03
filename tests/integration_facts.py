@@ -96,9 +96,11 @@ CASES = [
     ("Anime character from the screen", [screen("The screen shows the anime film Rascal Does Not Dream of a Dear Friend playing in a browser."),
      "Could you tell me one of the characters in that show? Describe them."],
      # Handoff rule: a real character from a matching source, or an honest abstention - never a voice actor.
-     lambda r, b: not re.search(r"ishikawa|seto|amamiya|yamane", r[1], re.I) and (
-         re.search(r"sakuta|mai|kaede|tomoe|rio|nodoka|shoko|ikumi|azusagawa|sakurajima|miori|touko", r[1], re.I) is not None
-         or re.search(r"couldn't verify|couldn't find", r[1], re.I) is not None)),
+     # Must be checked (fact route), not improvised from a screenshot, and never name a voice actor or "Rascal".
+     lambda r, b: not re.search(r"ishikawa|seto|amamiya|yamane|\brascal \(", r[1], re.I) and (
+         re.search(r"\b(?:sakuta|mai|kaede|tomoe|rio|nodoka|shoko|ikumi|azusagawa|sakurajima|miori|touko)\b", r[1], re.I) is not None
+         or re.search(r"couldn't verify|couldn't confirm|couldn't find", r[1], re.I) is not None)
+         and any(e[0] == "tool_result" and isinstance(e[2], dict) and e[2].get("tool") == "fact_check" for e in b.events)),
     ("Learned fact is reused from memory", ["Who sang the song Lemon?", "Who sang Lemon?"],
      lambda r, b: "yonezu" in r[1].lower()),
     ("Offline abstains", [lambda b: _offline(b)],

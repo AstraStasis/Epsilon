@@ -400,10 +400,12 @@ class Supervisor:
                 log.error("PersonaPlex cannot keep up with live input; stopping instead of accumulating delay")
                 self._sleep()
             return  # Continuous silence + speech, with no end-of-utterance gating or output pause.
-        # Speaker mode avoids claiming acoustic echo cancellation: demand a louder near-end signal.
-        # For reliable natural barge-in use headphones; speaker mode remains best-effort.
-        if self.config.audio_mode == "speakers" and self.speaking:
-            speech = speech and rms >= max(0.025, self.config.min_rms * 4)
+        # Until reference-audio AEC is available, speaker mode is explicitly
+        # half duplex. Loudness alone cannot distinguish the speaker from a user.
+        if self.config.audio_mode == "speakers" and (self.speaking or time.monotonic() < self.speaking_until):
+            self.segmenter.reset()
+            self.playback_paused.clear()
+            return
         previous_frames = len(self.segmenter.frames)
         onset, audio = self.segmenter.feed(frame, speech)
         if onset:
@@ -418,7 +420,8 @@ class Supervisor:
             reason = "length" if (previous_frames + 1) * 30 >= self.config.max_utterance_seconds * 1000 else "silence"
             self.audio_ended = {self.utterance_turn: time.monotonic() - (self.config.silence_ms / 1000 if reason == "silence" else 0)}
             log.info("Speech segment candidate=%s duration_ms=%s end=%s", self.utterance_turn, len(audio)//32, reason)
-            put_latest(self.commands, ("audio", self.utterance_turn, audio))
+            put_latest(self.commands, ("audio", self.utterance_turn,
+                                      {"pcm": audio, "epoch": current(self.epoch)}))
             self.last_activity = time.monotonic()
             self._state("thinking")
 

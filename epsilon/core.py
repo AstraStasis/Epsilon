@@ -38,6 +38,7 @@ class Settings:
     output_device: object = None
     idle_seconds: int = 180
     start_awake: bool = False
+    wake_ack: str = "silent"
     passive_on_wake: bool = False
     standby_suggestions: bool = True
     wake_hotkey_key: str = "Space"
@@ -62,7 +63,7 @@ class Settings:
     assistant_names: tuple = ("epsilon", "jarvis")
     group_followup_seconds: float = 6.0
     call_audio_device: object = None  # speaker whose output is heard in call mode; null = Windows default
-    ack_actions: bool = True         # say a short acknowledgement while slower actions are planned
+    ack_actions: bool = False        # optional legacy spoken acknowledgement after an actual plan
     home_country: str = ""           # ISO code for holiday questions; empty = the Windows region (e.g. PH)
 
     @classmethod
@@ -84,6 +85,8 @@ class Settings:
             raise ValueError("Invalid PersonaPlex memory limits")
         if result.audio_mode not in ("headphones", "speakers"):
             raise ValueError("audio_mode must be headphones or speakers")
+        if result.wake_ack not in ("silent", "brief"):
+            raise ValueError("wake_ack must be silent or brief")
         for field, low, high in (("silence_ms", 300, 2000), ("speech_start_ms", 60, 600),
                                  ("idle_seconds", 0, 7200), ("max_utterance_seconds", 5, 120),
                                  ("vad_aggressiveness", 0, 3), ("cpu_threads", 1, 12),
@@ -145,7 +148,7 @@ _SLEEP = r"go to sleep|sleep mode|sleep|(?:go )?stand\s?by|power down|goodbye|go
 def _control_phrase(text, choices, lead=""):
     words = " ".join(re.findall(r"\w+", text.lower()))
     # Polite or cancelling lead-ins ("okay", "forget it, stand by") and trailing softeners ("for now").
-    prefix = r"(?:(?:oh|yeah|could you|can you|you don t have to do that|just|ok|okay|hey|epsilon|jarvis|please|alright|all right|right|thanks|thank you|" + lead + r")\s+)*"
+    prefix = r"(?:(?:oh|yeah|um|uh|erm|hmm|well|so|could you|can you|you don t have to do that|just|ok|okay|hey|epsilon|jarvis|please|alright|all right|right|thanks|thank you|" + lead + r")\s+)*"
     suffix = r"(?:\s+(?:please|now|for now|for a bit|for a while|for a moment|then|thanks|thank you|sir))*"
     return bool(re.fullmatch(prefix + rf"({choices})(?:\s+\1)*" + suffix, words))
 

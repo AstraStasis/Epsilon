@@ -66,6 +66,35 @@ class Base(unittest.TestCase):
 
 
 class LatestSessionTests(Base):
+    def test_cpp_generation_removes_unfenced_prose_preamble(self):
+        source = '#include <iostream>\nint main() { return 0; }'
+        with patch.object(self.brain, "_writer_messages", return_value=[]), \
+                patch.object(self.brain, "_tokens", return_value=iter(['Hello, I am Epsilon.\n\n' + source])):
+            self.assertEqual(self.brain._generate_text("Write a C++ introduction program"), source)
+
+    def test_corrected_preferences_supersede_old_values_without_erasing_records(self):
+        b = self.brain
+        b.memory.add_fact("My favorite color is blue", origin="explicit", now=100)
+        b.memory.add_fact("My favorite color is green", origin="explicit", now=200)
+        b.memory.add_fact("The user's favorite color is blue", origin="learned", now=300)
+        self.assertEqual(b.memory.facts(), ["My favorite color is green"])
+        self.assertEqual(b.memory.db.execute("SELECT COUNT(*) FROM facts").fetchone()[0], 3)
+        with patch.object(desktop, "get_all_memories", return_value=[]):
+            b._quick("What's my favorite color?", 1, 0)
+        self.assertIn("green", " ".join(b.tts.lines))
+        self.assertNotIn("blue", " ".join(b.tts.lines))
+        b.memory.add_fact("My favorite color is blue", origin="explicit", now=400)
+        self.assertEqual(b.memory.facts(), ["My favorite color is blue"])
+
+    def test_fast_reply_history_contains_only_delivered_audio_once(self):
+        b = self.brain
+        b.last_turn = 1
+        b._say("First sentence. Undelivered sentence.")
+        b.tts.heard = lambda turn: "First sentence."
+        b.commit_heard()
+        b.commit_heard()
+        self.assertEqual(b.history, [{"role": "assistant", "content": "First sentence."}])
+
     def test_personal_recall_survives_reopening_database_without_routing(self):
         b = self.brain
         b.memory.add_fact("My favorite color is blue", origin="explicit")
@@ -84,7 +113,7 @@ class LatestSessionTests(Base):
             self.assertIn("blue", " ".join(self.brain.tts.lines))
             self.brain.tts.lines.clear()
             self.assertTrue(self.brain._quick("What's my favorite artist?", 1, 0))
-            self.assertIn("don't have a saved answer", " ".join(self.brain.tts.lines))
+            self.assertIn("don't have that stored", " ".join(self.brain.tts.lines))
 
     def test_suffix_remember_is_persisted_immediately(self):
         with patch.object(desktop, "remember_fact") as save:
@@ -172,7 +201,7 @@ class GroundedAnswerTests(Base):
                 patch.object(b, "_tokens", side_effect=lambda *a, **k: answer("One of her famous songs is Lemon.")):
             spoken = self.ask("What is one of Ado's famous songs?")
         self.assertNotIn("Lemon", spoken)
-        self.assertIn("couldn't verify", spoken)
+        self.assertIn("couldn't confirm", spoken)
         self.assertEqual(b.memory.recall("Ado famous songs"), [])  # nothing unsupported is learned
 
     def test_supported_answer_is_spoken_learned_and_cited(self):
@@ -213,7 +242,7 @@ class GroundedAnswerTests(Base):
                 patch.object(b, "_tokens", side_effect=lambda *a, **k: answer(
                     "The sources describe a different singer.", supported=False)):
             spoken = self.ask("Who is the singer Zorvaxa Quintellion?")
-        self.assertIn("couldn't verify", spoken)
+        self.assertIn("couldn't confirm", spoken)
         self.assertEqual(b.last_sources, [])
 
     def test_interrupted_lookup_speaks_nothing_further(self):

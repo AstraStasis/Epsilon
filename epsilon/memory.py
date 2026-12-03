@@ -38,6 +38,26 @@ def overlap(query, text):
     return len(wanted & set(_terms(text))) / len(wanted) if wanted else 0.0
 
 
+def current_facts(facts):
+    """Resolve narrowly recognized single-value preferences, newest/most authoritative first.
+
+    Keep original records on disk; do not guess that unrelated statements conflict.
+    """
+    result, seen, slots = [], set(), set()
+    for text in facts:
+        canonical = fold(text).replace("favourite", "favorite").replace("colour", "color")
+        match = re.fullmatch(r"(?:(?:my|the user's|the user s|your) )?"
+                             r"(favorite [a-z ]{1,35}|name|birthday) (?:is|was) (.+)", canonical)
+        slot = match[1] if match else None
+        if canonical in seen or slot and slot in slots:
+            continue
+        seen.add(canonical)
+        if slot:
+            slots.add(slot)
+        result.append(text)
+    return result
+
+
 class LongTermMemory:
     def __init__(self, path=None):
         self.path = path or ROOT / "memory.db"
@@ -134,6 +154,10 @@ class LongTermMemory:
             existing = self.db.execute("SELECT id, text FROM facts").fetchall()
             for row_id, old in existing:
                 if fold(old) == fold(text) or (overlap(text, old) >= 0.8 and overlap(old, text) >= 0.8):
+                    if origin == "explicit":
+                        self.db.execute("UPDATE facts SET origin = 'explicit', created = ? WHERE id = ?",
+                                        (now if now is not None else time.time(), row_id))
+                        self.db.commit()
                     return False
             cursor = self.db.execute("INSERT INTO facts (text, origin, created) VALUES (?, ?, ?)",
                                      (text, origin, now or time.time()))
@@ -143,7 +167,8 @@ class LongTermMemory:
 
     def facts(self, limit=40):
         with self.lock:
-            return [t for (t,) in self.db.execute("SELECT text FROM facts ORDER BY created DESC LIMIT ?", (limit,))]
+            rows = self.db.execute("SELECT text FROM facts ORDER BY (origin = 'explicit') DESC, created DESC, id DESC").fetchall()
+        return current_facts([t for (t,) in rows])[:limit]
 
     def forget(self, text):
         """Removes learned facts and stored knowledge matching the description. Returns how many."""
@@ -162,11 +187,11 @@ class LongTermMemory:
         return removed
 
     # ------------------------------------------------------------------ prompt context
-    def context_for(self, text, now=None):
+    def context_for(self, text, now=None, include_facts=True):
         """A compact block for the system prompt: relevant memories only, dated."""
         now = now or time.time()
         lines = []
-        facts = self.facts(15)
+        facts = self.facts(15) if include_facts else []
         if facts:
             lines.append("Things you have learned about the user: " + "; ".join(facts) + ".")
         for episode in self.episodes(text):
