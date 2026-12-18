@@ -46,10 +46,17 @@ class ConversationTests(Base):
         self.brain.commit_heard()
         self.assertEqual(self.brain.history, [{"role": "assistant", "content": "Opened the folder."}])
 
-    def test_silent_wake_replay_and_no_default_action_ack(self):
+    def test_silent_wake_replay_and_configurable_action_ack(self):
         self.brain.process("Wake up.", 1)
+        self.assertEqual(self.brain.tts.lines, [])
+        self.brain.config.ack_actions = False
         self.brain.on_plan([{"tool": "browser_search"}])
         self.assertEqual(self.brain.tts.lines, [])
+        self.brain.config.ack_actions = True
+        self.brain.on_plan([{"tool": "browser_search"}])
+        self.assertEqual(self.brain.tts.lines, ["On it, sir."])
+        self.brain.on_plan([{"tool": "browser_search"}])
+        self.assertEqual(self.brain.tts.lines, ["On it, sir."], "never double-ack the same turn")
 
     def test_compound_clock_and_correction(self):
         for text in ("Could you tell me what time and day is it?", "What time and date is it right now?"):

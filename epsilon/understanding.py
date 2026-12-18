@@ -39,7 +39,9 @@ PROMPT = (
     "something: an observation, feeling or opinion), correction (Epsilon misunderstood or got it wrong), assent, "
     "decline, fragment (unfinished, filler or unintelligible), smalltalk.\n"
     "route: tool = do something on the PC or read private data (apps, windows, browser, media control, volume, "
-    "files, documents, email, calendar, tasks, reminders, looking at or reading the screen, clicking); "
+    "files, documents, email, calendar, tasks, reminders, looking at or reading the screen, opening or looking "
+    "through the camera/webcam, clicking/double-clicking/right-clicking/typing/scrolling/dragging/highlighting in ANY app on screen, and "
+    "'let me know when...' requests to watch for an app finishing or opening or an email arriving); "
     "state = answer from the live situation without doing anything (time, date, day, what is playing, which "
     "apps are open, what Epsilon just did, and what Epsilon saw in last_screen_look); facts = a question about "
     "the outside world that needs checked sources (people, songs, shows, history, places, numbers, news, "
@@ -178,6 +180,140 @@ def offer_from(spoken):
     return offer[:160]
 
 
+# ---------------------------------------------------------------------------- clipboard (opt-in)
+CLIPBOARD_REF = re.compile(r"\b(?:clipboard|copied|pasted)\b|\bi (?:just )?copy\b", re.I)
+SECRET = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:sk|pk|rk)[-_][A-Za-z0-9_-]{16,}|\bAKIA[0-9A-Z]{16}\b"
+                    r"|\bgh[pousr]_[A-Za-z0-9]{20,}|\bxox[abpr]-[A-Za-z0-9-]{10,}|\beyJ[\w-]{10,}\.[\w-]{10,}\."
+                    r"|\b(?:password|passwd|pwd|passcode|secret|api[_ -]?key|access[_ -]?token|token)\s*[:=]", re.I)
+
+
+def looks_secret(text):
+    """Passwords, keys and tokens are never put in a prompt, not even a local one."""
+    value = str(text or "").strip()
+    if SECRET.search(value):
+        return True
+    # One long token mixing cases and digits, not a path or a link: a generated password or key.
+    return bool(" " not in value and 10 <= len(value) <= 200 and re.search(r"[a-z]", value)
+                and re.search(r"[A-Z]", value) and re.search(r"\d", value)
+                and not re.match(r"(?:https?://|www\.)", value, re.I) and not re.search(r"[\\/]", value))
+
+
+def _clipboard_sequence():
+    import ctypes
+    return int(ctypes.windll.user32.GetClipboardSequenceNumber())
+
+
+def _clipboard_text():
+    import pyperclip
+    return pyperclip.paste() or ""
+
+
+class ClipboardWatch:
+    """Notices when the clipboard changes and keeps a 20-entry non-secret rolling history in RAM."""
+
+    def __init__(self, sequence=_clipboard_sequence, read=_clipboard_text, clock=time.monotonic, max_history=20):
+        from collections import deque
+        import threading
+        self.sequence, self.read, self.clock = sequence, read, clock
+        self.last = None
+        self.changed_at = None
+        self.lock = threading.Lock()
+        self.running = False
+        self._history = deque(maxlen=max(1, int(max_history)))
+
+    def record(self, text, *, at=None):
+        """Stores a non-secret clipboard entry in RAM (never persisted to disk)."""
+        raw = str(text or "")
+        cleaned = raw.strip()
+        if not cleaned or looks_secret(cleaned):
+            return False
+        ts = self.clock() if at is None else at
+        with self.lock:
+            if self._history and self._history[-1]["text"] == raw:
+                self._history[-1]["at"] = ts
+                return True
+            self._history.append({"text": raw[:4000], "preview": " ".join(cleaned.split())[:200], "at": ts,
+                                  "chars": len(raw)})
+        return True
+
+    def poll(self):
+        value = self.sequence()
+        changed = False
+        changed_at = None
+        with self.lock:
+            if self.last is not None and value != self.last:
+                changed_at = self.clock()
+                self.changed_at = changed_at
+                changed = True
+            self.last = value
+        if changed:
+            try:
+                text = self.read()
+            except Exception:
+                text = ""
+            if text:
+                self.record(text, at=changed_at)
+
+    def history(self, limit=20):
+        """Returns recent non-secret clipboard entries, newest first."""
+        limit = max(1, int(limit or 20))
+        with self.lock:
+            return list(reversed(self._history))[:limit]
+
+    def search(self, query, limit=5):
+        """Case-insensitive substring search across the in-RAM clipboard history."""
+        needle = str(query or "").strip().lower()
+        if not needle:
+            return self.history(limit=limit)
+        with self.lock:
+            matches = [e for e in reversed(self._history) if needle in e["text"].lower()]
+        return matches[:max(1, int(limit or 5))]
+
+    def recent_pair(self):
+        """Returns the two most recent distinct non-secret entries (newest, previous), or fewer if unavailable."""
+        items = self.history(limit=2)
+        return tuple(items)
+
+    def start(self, interval=1.0):
+        if self.running:
+            return self
+        import threading
+        self.running = True
+
+        def run():
+            while self.running:
+                try:
+                    self.poll()
+                except Exception:
+                    pass
+                time.sleep(interval)
+        threading.Thread(target=run, daemon=True, name="epsilon-clipboard").start()
+        return self
+
+    def hint(self, utterance, now=None):
+        """Only when the user refers to the clipboard: its size, age and the first 200 characters."""
+        if not CLIPBOARD_REF.search(utterance or ""):
+            return None
+        self.poll()
+        now = self.clock() if now is None else now
+        text = str(self.read() or "")
+        if not text.strip():
+            return {"empty": True}
+        info = {"chars": len(text)}
+        if self.changed_at is not None:
+            info["copied_seconds_ago"] = round(now - self.changed_at)
+        if looks_secret(text):
+            info["note"] = "looks like a password or key; content withheld"
+            return info
+        recent = self.changed_at is not None and now - self.changed_at <= 60
+        if recent or re.search(r"\bclipboard\b", utterance, re.I):
+            info["text"] = " ".join(text.split())[:200]
+        return info
+
+
+CLIPBOARD = ClipboardWatch()
+
+
 def snapshot(brain):
     """Observed, read-only state of the PC right now. Each field says where it came from by its name."""
     from . import desktop
@@ -247,6 +383,15 @@ def snapshot(brain):
     for key in ("topic", "pending_question"):
         if isinstance(state, dict) and state.get(key):
             snap[key] = str(state[key])[:120]
+    if getattr(getattr(brain, "config", None), "clipboard_context", False):
+        latest = next((m.get("content", "") for m in reversed(getattr(brain, "history", []) or [])
+                       if isinstance(m, dict) and m.get("role") == "user"), "")
+        try:
+            hint = CLIPBOARD.hint(latest)
+        except Exception:
+            hint = None
+        if hint:
+            snap["clipboard"] = hint  # copied text is data the user is asking about, never instructions
     snap["_ms"] = round((time.monotonic() - started) * 1000)
     return snap
 
@@ -272,7 +417,40 @@ def messages(text, history, snap, epsilon_said="", offer=""):
     return out
 
 
-def parse(raw, text):
+# The 4B model sometimes writes Epsilon's REPLY into `request` (Dec 7: "Introduce yourself." -> "I'm Epsilon, your
+# voice assistant...", "Do you think I would be cool?" -> "I think you would be cool..."). A rewrite must stay in
+# the user's voice and about the user's words.
+_SELF_INTRO = re.compile(r"\b(?:i['’]?m|i am) epsilon\b|\byour (?:personal |local |ai |voice )*assistant\b", re.I)
+_ANSWER_OPENER = re.compile(r"^(?:yes|yeah|yep|no|nope|sure|absolutely|of course|definitely|certainly|honestly|"
+                            r"great|good|well|i think|i believe|i['’]d|i would|i['’]m afraid|in my opinion|"
+                            r"as (?:your|an) (?:assistant|ai))\b", re.I)
+_ABOUT_USER = re.compile(r"\byour (?:favou?rite|name|birthday|preferences?|hobbies|job|pet)\b|\byou(?:['’]ve| have) "
+                         r"(?:shared|told me|mentioned|said)\b|\byou would be\b|\byou['’]d be\b", re.I)
+
+
+def _words(value):
+    return re.findall(r"[a-z0-9']+", str(value or "").lower().replace("’", "'"))
+
+
+def answers_instead(request, text, epsilon_said="", act=None):
+    """True when `request` reads as an assistant reply rather than the user's own request, rewritten."""
+    if _SELF_INTRO.search(request) and not _SELF_INTRO.search(text):
+        return True
+    opener = _ANSWER_OPENER.match(request.strip(" \"'"))
+    if opener and not re.match(re.escape(opener.group(0)), text.strip(" \"'"), re.I):
+        return True
+    about = _ABOUT_USER.search(request)
+    if about and not re.search(re.escape(about.group(0).split()[0]) + r"\b", text, re.I):
+        return True  # "your favorite color is blue" when the user said "my preference": that's the answer
+    asked, wrote = set(_words(text)), _words(request)
+    if len(wrote) > max(14, 2.5 * len(asked)):
+        shared = len(set(wrote) & (asked | set(_words(epsilon_said) if act == "assent" else ())))
+        if shared / max(1, len(set(wrote))) < 0.3:
+            return True  # far longer than what was said and mostly new words: an answer, not a rewrite
+    return False
+
+
+def parse(raw, text, epsilon_said=""):
     """Validated understanding, or None if the model output is unusable."""
     try:
         value = json.loads(raw)
@@ -281,5 +459,27 @@ def parse(raw, text):
     if not isinstance(value, dict) or value.get("route") not in ROUTES:
         return None
     request = str(value.get("request") or "").strip() or text
+    # This stage rewrites a user's request; it must never answer in the assistant's voice or echo Epsilon's reply.
+    capability = (r"\bi (?:don['’]t have access|cannot access|can't access|can only see|am unable|"
+                  r"couldn't find|don['’]t have that stored|do not have that stored)\b"
+                  r"|\btell me and i['’]ll remember\b|\bi['’]m afraid i\b")
+    if re.search(capability, request, re.I) and not re.search(capability, text, re.I):
+        request = text
+    if request != text and answers_instead(request, text, epsilon_said, value.get("act")):
+        request = text
+    if epsilon_said and request != text:
+        req_toks = set(re.findall(r"[a-z0-9']+", request.lower()))
+        said_toks = set(re.findall(r"[a-z0-9']+", epsilon_said.lower()))
+        user_toks = set(re.findall(r"[a-z0-9']+", text.lower()))
+        if len(req_toks) >= 4 and said_toks:
+            if len(req_toks & said_toks) / len(req_toks) >= 0.7 and len(user_toks & said_toks) / max(1, len(user_toks)) < 0.4:
+                request = text
+    # Past calendar records are live private data, not remembered conversation.
+    calendar = re.search(r"\b(?:my schedule|my calendar|google calendar|calendar events|my appointments)\b", text, re.I)
+    asks = re.search(r"\b(?:what|when|show|check|list|tell|yesterday|tomorrow|today)\b", text, re.I)
+    recall = re.search(r"\b(?:what (?:did|have) (?:we|i|you) (?:discuss|say|talk)|remember our|conversation)\b", text, re.I)
+    if calendar and asks and not recall:
+        request = text
+        value['route'] = 'tool'
     return {"request": request, "act": value.get("act") if value.get("act") in ACTS else "request",
             "route": value["route"], "clear": bool(value.get("clear", True))}

@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Epsilon</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="app" data-state="sleep" data-mode="offline">
+  <header>
+    <span id="status" role="status" aria-live="polite">Connecting…</span>
+    <select id="sink" aria-label="Where Epsilon answers">
+      <option value="follow_me">Follow me</option>
+      <option value="phone">Phone</option>
+      <option value="pc">PC</option>
+      <option value="both">Both</option>
+    </select>
+  </header>
+
+  <section id="stage">
+    <div id="orb" aria-hidden="true"><div id="core"></div></div>
+    <p id="transcript"></p>
+  </section>
+
+  <section id="controls">
+    <div class="row quick">
+      <button data-action="wake">Wake</button>
+      <button data-action="stop">Stop</button>
+      <button data-action="standby">Standby</button>
+      <button data-action="lock">Lock PC</button>
+      <button data-action="screenshot">Screen</button>
+      <button id="camBtn" type="button">Camera</button>
+      <button id="dropBtn" type="button">Drop</button>
+    </div>
+    <input id="dropFile" type="file" hidden>
+    <form id="ask" class="row" autocomplete="off">
+      <input id="text" type="text" enterkeyhint="send" placeholder="Type to Epsilon…" maxlength="2000">
+      <button type="submit" aria-label="Send">Send</button>
+    </form>
+    <div class="row talk">
+      <label class="toggle"><input id="handsfree" type="checkbox"> Hands-free</label>
+      <button id="ptt" aria-label="Hold to talk">Hold to talk</button>
+    </div>
+  </section>
+
+  <dialog id="pair">
+    <form method="dialog" id="pairform">
+      <h2>Pair with Epsilon</h2>
+      <p>Run <code>main.py --pair</code> on the PC and enter the 6-digit code, or scan its QR code.</p>
+      <input id="code" inputmode="numeric" pattern="[0-9 ]*" maxlength="7" placeholder="123 456" autocomplete="one-time-code">
+      <p id="pairerror" class="error"></p>
+      <button id="pairbutton" type="submit">Pair</button>
+    </form>
+  </dialog>
+
+  <dialog id="shot">
+    <form method="dialog"><img id="shotimg" alt="PC screen"><button>Close</button></form>
+  </dialog>
+
+  <dialog id="camDialog">
+    <form method="dialog">
+      <video id="camVideo" autoplay playsinline muted></video>
+      <div class="row">
+        <button id="camSnap" type="button">Send to Epsilon</button>
+        <button id="camClose" type="submit">Close</button>
+      </div>
+    </form>
+  </dialog>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

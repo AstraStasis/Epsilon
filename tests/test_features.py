@@ -237,7 +237,7 @@ class BrainRoutingTests(unittest.TestCase):
                 patch.object(b, "_llm_try_dispatch_tool", return_value="Brightness set to 40 percent.") as planner:
             b.process("my eyes hurt from this glare", 1)
         planner.assert_called_once()
-        self.assertEqual(b.tts.messages, ["Brightness set to 40 percent."])
+        self.assertEqual(b.tts.messages, ["On it, sir.", "Brightness set to 40 percent."])
 
     def test_classifier_failure_falls_back_to_chat(self):
         b = self.brain

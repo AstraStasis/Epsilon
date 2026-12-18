@@ -312,8 +312,14 @@ def _find_app_window(app_name: str) -> tuple[int | None, str]:
                 pass
 
             score = 0
+            # UWP apps (Calculator, Settings, Photos...) all share ApplicationFrameWindow, including hidden
+            # zero-title hosts; only credit ApplicationFrameWindow when the window title actually matches.
             if cls_name and any(cls_name.lower() == c.lower() for c in spec["classes"]):
-                score += 100
+                if cls_name.lower() == "applicationframewindow":
+                    if title and any(t in title.lower() for t in spec["titles"] if t):
+                        score += 100
+                else:
+                    score += 100
             if exe_name and any(exe_name == e.lower() for e in spec["exes"]):
                 if title.strip():
                     score += 90
@@ -428,7 +434,7 @@ def scan_active_ui() -> str:
     window_name = "Unknown"
     try:
         import uiautomation as auto
-        with auto.UIAutomationInitializerInThread():
+        with auto.UIAutomationInitializerInThread():    
             if target_hwnd:
                 try:
                     window = auto.ControlFromHandle(target_hwnd)
@@ -454,7 +460,7 @@ def scan_active_ui() -> str:
             element_id = 1
             start_time = time.time()
 
-            for control, depth in auto.WalkControl(window, maxDepth=14):
+            for control, _depth in auto.WalkControl(window, maxDepth=14):
                 if time.time() - start_time > 3.0 or element_id > 80:
                     if element_id > 80:
                         result += "\n... [TRUNCATED - Too many elements on screen]\n"
@@ -874,13 +880,30 @@ async def _media_session_action(action, app):
     import asyncio
     from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as Manager
     manager = await Manager.request_async()
-    if app:
-        matches = [s for s in manager.get_sessions() if app.casefold() in s.source_app_user_model_id.casefold()]
+    non_media = {"notepad", "notepad.exe", "code", "code.exe", "explorer", "explorer.exe",
+                 "cmd", "cmd.exe", "powershell", "powershell.exe", "windowsterminal", "calculator"}
+    req_app = (app or "").strip()
+    if req_app.lower() in non_media:
+        req_app = ""  # LLM occasionally echoes the foreground editor; control the active player instead
+    session = None
+    if req_app:
+        sessions = list(manager.get_sessions())
+        matches = [s for s in sessions if req_app.casefold() in s.source_app_user_model_id.casefold()]
+        if not matches and req_app.lower().endswith(".exe"):
+            stem = req_app[:-4]
+            matches = [s for s in sessions if stem.casefold() in s.source_app_user_model_id.casefold()]
         session = matches[0] if len(matches) == 1 else None
+        if session is None and action in ("pause", "play"):
+            # Fallback to the currently active/playing Windows media session (e.g. YouTube in Opera when LLM guessed Spotify).
+            playing = [s for s in sessions if s.get_playback_info().playback_status.name.lower() == "playing"]
+            session = playing[0] if (action == "pause" and playing) else manager.get_current_session()
+            if session is not None:
+                req_app = ""
     else:
         session = manager.get_current_session()
     if session is None:
-        return "No media session available for " + (app or "the current player") + "."
+        return "No media session available for " + (req_app or "the current player") + "."
+    app = req_app
     def state():
         return session.get_playback_info().playback_status.name.lower()
     async def track():
@@ -971,6 +994,10 @@ def control_media(action: str, app: str = "") -> str:
         "volumemute": (0xAD, 1, "Toggled system mute."),
     }
     action_clean = str(action).lower().strip()
+    # Recover cleanly if a small LLM leaks trailing JSON syntax (e.g. "pause}}`user{").
+    m_act = re.match(r"^(playpause|nexttrack|prevtrack|volumeup|volumedown|volumemute|play|pause|status)\b", action_clean)
+    if m_act and action_clean != m_act.group(1) and any(ch in action_clean for ch in "{}[]`\"'"):
+        action_clean = m_act.group(1)
     if action_clean in {"play", "pause", "status"}:
         import asyncio
         try:
@@ -1017,8 +1044,9 @@ def minimize_window() -> str:
         import win32gui, win32con
         hwnd = _get_target_app_window()
         if hwnd:
-            title = win32gui.GetWindowText(hwnd)
+            title = win32gui.GetWindowText(hwnd).rstrip(".")
             win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
+            time.sleep(0.08)
             return f"Minimized {title}."
         return "No active window to minimize."
     except Exception as e:
@@ -1031,7 +1059,7 @@ def maximize_window() -> str:
         import win32gui, win32con
         hwnd = _get_target_app_window()
         if hwnd:
-            title = win32gui.GetWindowText(hwnd)
+            title = win32gui.GetWindowText(hwnd).rstrip(".")
             win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
             return f"Maximized {title}."
         return "No active window to maximize."
@@ -1040,27 +1068,41 @@ def maximize_window() -> str:
 
 
 def scroll_page(direction: str = "down", distance: str = "medium") -> str:
-    """Scrolls the current page up or down. distance: little, medium, page or all_the_way (top/bottom)."""
-    dist_map = {"little": 4, "medium": 12, "page": 28, "all_the_way": 120}
+    """Scrolls the current page up or down. distance: little, medium, large, page or all_the_way (top/bottom)."""
+    dist_map = {"little": 3, "medium": 6, "large": 12, "page": 16, "all_the_way": 60}
     direction, distance = str(direction).lower(), str(distance).lower().replace(" ", "_")
     to_end = direction in ("top", "bottom") or distance in ("all_the_way", "all", "top", "bottom", "end", "the_top", "the_bottom")
     if direction == "top" or distance in ("top", "the_top"):
         direction = "up"
     elif direction == "bottom" or distance in ("bottom", "the_bottom", "end"):
         direction = "down"
-    clicks = dist_map.get(distance, 12)
+    notches = dist_map.get(distance, 6)
     sign = 1 if direction == "up" else -1
     try:
         hwnd = _get_target_app_window()
         if hwnd:
             _force_foreground_window(hwnd)
+            if not to_end:
+                # Windows routes WM_MOUSEWHEEL to the window UNDER the cursor, not the foreground window!
+                # If the cursor is sitting on the taskbar, sidebar, or title bar, move it into the content center first.
+                try:
+                    import win32gui
+                    left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+                    if (right - left) >= 260 and (bottom - top) >= 220:
+                        cx, cy = pyautogui.position()
+                        in_content = (left + 120 <= cx <= right - 60) and (top + 130 <= cy <= bottom - 60)
+                        if not in_content:
+                            pyautogui.moveTo((left + right) // 2, (top + bottom) // 2, duration=0.05)
+                except Exception:
+                    pass
         if to_end:
             # Home/End reach the true top/bottom in one step; wheel clicks often stop short on long pages.
             pyautogui.hotkey("ctrl", "home" if direction == "up" else "end")
             return f"Scrolled to the {'top' if direction == 'up' else 'bottom'}."
-        for _ in range(clicks):
-            pyautogui.scroll(sign * 100)
-            time.sleep(0.015)
+        # Send true Windows WHEEL_DELTA (120) multiples so Chromium/Opera GX/Electron never ignore sub-120 deltas.
+        for _ in range(notches):
+            pyautogui.scroll(sign * 120)
+            time.sleep(0.02)
         return f"Scrolled {direction}."
     except Exception as e:
         return f"Scroll failed: {e}"
@@ -1432,6 +1474,45 @@ def _is_spotify_playing(hwnd: int = None) -> tuple[bool, str]:
     return False, title
 
 
+_SPOTIFY_STOP = frozenset({"the", "and", "for", "with", "feat", "from", "song", "track", "music", "play", "spotify"})
+_SPOTIFY_TRANSPORT_NOISE = frozenset({
+    "next", "previous", "skip", "skip forward", "skip back", "shuffle", "enable shuffle",
+    "disable shuffle", "repeat", "enable repeat", "pause", "mute", "unmute", "queue",
+    "now playing", "now playing view", "connect to a device", "lyrics", "full screen",
+})
+
+
+def _spotify_center_bounds(win_rect: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    """Returns `(left, top, right, bottom)` for Spotify's main search-results pane, excluding left Library,
+    right Now-Playing/Queue sidebar, top search bar, and bottom transport controls."""
+    wl, wt, wr, wb = win_rect
+    ww = max(1, wr - wl)
+    left = wl + max(280, int(ww * 0.22))
+    right = wr - (max(260, int(ww * 0.20)) if ww >= 1150 else 16)
+    if right <= left + 160:
+        right = wr - 16
+    top = wt + 110
+    bottom = wb - 120
+    return left, top, right, bottom
+
+
+def _spotify_track_matches(track: str, query: str) -> bool:
+    """True when the Spotify window title `track` overlaps meaningfully with the requested `query`."""
+    t_low = (track or "").strip().lower()
+    q_low = (query or "").strip().lower()
+    if not t_low or not q_low:
+        return False
+    if q_low in t_low:
+        return True
+    q_words = [w for w in re.findall(r"[a-z0-9]+", q_low) if len(w) >= 3 and w not in _SPOTIFY_STOP]
+    if not q_words:
+        q_words = [w for w in re.findall(r"[a-z0-9]+", q_low) if len(w) >= 2]
+    t_words = set(re.findall(r"[a-z0-9]+", t_low))
+    if not q_words:
+        return False
+    return any(w in t_words or w in t_low for w in q_words)
+
+
 def _trigger_spotify_window_play(hwnd: int, search_query: str = "") -> tuple[bool, str]:
     """
     Uses Windows UIAutomation + keyboard/mouse fallbacks on the Spotify window (`hwnd`)
@@ -1441,66 +1522,80 @@ def _trigger_spotify_window_play(hwnd: int, search_query: str = "") -> tuple[boo
     _force_foreground_window(hwnd)
     time.sleep(0.3)
 
-    # 1. If a search query was used, try clicking the Play button on the top search result card/row
+    # 1. If a search query was used, click ONLY a matching control inside the center search-results pane!
     if search_query:
         try:
-            import uiautomation as auto
+            from . import screen_observer
             win_rect = win32gui.GetWindowRect(hwnd)
-            with auto.UIAutomationInitializerInThread():
-                root = auto.ControlFromHandle(hwnd)
-                play_buttons = []
-                query_matches = []
-                q_lower = search_query.lower()
+            c_left, c_top, c_right, c_bottom = _spotify_center_bounds(win_rect)
+            q_lower = search_query.lower()
+            q_words = [w for w in re.findall(r"[a-z0-9]+", q_lower) if len(w) >= 3 and w not in _SPOTIFY_STOP]
 
-                for ctrl, _ in auto.WalkControl(root, maxDepth=14):
-                    if ctrl.IsOffscreen:
+            # Fast single-call COM cache reaches depth 32 (Spotify CEF search rows sit at depth 15-24!)
+            elems = screen_observer._cached_uia_elements(hwnd, max_elements=260, budget_s=0.9)
+            if elems is None:
+                elems = screen_observer._walk_window_elements(hwnd, max_elements=220, budget_s=0.9)
+
+            matched_play = []
+            query_matches = []
+            for e in elems or ():
+                cx, cy = e.center
+                if not (c_left < cx < c_right and c_top < cy < c_bottom):
+                    continue
+                name = (e.name or "").strip()
+                if not name:
+                    continue
+                name_lower = name.lower()
+                if name_lower in _SPOTIFY_TRANSPORT_NOISE:
+                    continue
+                if e.control_type == "ButtonControl" and name_lower.startswith("play "):
+                    hits = sum(1 for w in q_words if w in name_lower)
+                    if hits > 0 or q_lower in name_lower:
+                        matched_play.append((hits, cy, cx, name))
+                elif (q_lower in name_lower or (q_words and all(w in name_lower for w in q_words))) and e.control_type in (
+                    "HyperlinkControl", "ListItemControl", "DataItemControl", "TextControl", "ButtonControl",
+                ):
+                    query_matches.append((cy, cx, name))
+
+            if matched_play:
+                matched_play.sort(key=lambda item: (-item[0], item[1]))
+                _, py, px, _ = matched_play[0]
+                pyautogui.moveTo(px, py, duration=0.12)
+                time.sleep(0.08)
+                pyautogui.click(px, py)
+                time.sleep(0.8)
+                playing, track = _is_spotify_playing(hwnd)
+                if playing and _spotify_track_matches(track, search_query):
+                    return True, track
+
+            if query_matches:
+                query_matches.sort(key=lambda item: item[0])
+                my, mx, _ = query_matches[0]
+                pyautogui.moveTo(mx, my, duration=0.12)
+                time.sleep(0.15)
+                pyautogui.doubleClick(mx, my)
+                time.sleep(0.85)
+                playing, track = _is_spotify_playing(hwnd)
+                if playing and _spotify_track_matches(track, search_query):
+                    return True, track
+                # Clicking a track/artist link may have opened its page with a prominent green Play button in center pane
+                after_elems = screen_observer._cached_uia_elements(hwnd, max_elements=180, budget_s=0.7) or ()
+                for e in after_elems:
+                    cx, cy = e.center
+                    if not (c_left < cx < c_right and c_top < cy < c_bottom):
                         continue
-                    r = ctrl.BoundingRectangle
-                    if r.width() <= 0 or r.height() <= 0:
-                        continue
-                    # Restrict to main content area (exclude top title bar and bottom transport bar)
-                    in_content_area = (r.top > win_rect[1] + 75) and (r.bottom < win_rect[3] - 95)
-                    if not in_content_area:
-                        continue
-
-                    name = (ctrl.Name or "").strip()
-                    if not name:
-                        continue
-                    name_lower = name.lower()
-
-                    if ctrl.ControlType == auto.ControlType.ButtonControl and (
-                        name_lower == "play" or name_lower.startswith("play ")
-                    ):
-                        play_buttons.append((int((r.left + r.right) / 2), int((r.top + r.bottom) / 2), name))
-                    elif q_lower in name_lower and ctrl.ControlType in (
-                        auto.ControlType.HyperlinkControl,
-                        auto.ControlType.ListItemControl,
-                        auto.ControlType.TextControl,
-                        auto.ControlType.ButtonControl,
-                    ):
-                        query_matches.append((int((r.left + r.right) / 2), int((r.top + r.bottom) / 2), name))
-
-                if play_buttons:
-                    px, py, _ = play_buttons[0]
-                    pyautogui.moveTo(px, py, duration=0.15)
-                    time.sleep(0.1)
-                    pyautogui.click(px, py)
-                    time.sleep(0.8)
-                    playing, track = _is_spotify_playing(hwnd)
-                    if playing:
-                        return True, track
-
-                if query_matches:
-                    mx, my, _ = query_matches[0]
-                    pyautogui.moveTo(mx, my, duration=0.15)
-                    time.sleep(0.2)
-                    pyautogui.doubleClick(mx, my)
-                    time.sleep(0.8)
-                    playing, track = _is_spotify_playing(hwnd)
-                    if playing:
-                        return True, track
+                    nm = (e.name or "").strip().lower()
+                    if e.control_type == "ButtonControl" and (nm == "play" or (nm.startswith("play ") and _spotify_track_matches(nm, search_query))):
+                        pyautogui.click(cx, cy)
+                        time.sleep(0.8)
+                        playing, track = _is_spotify_playing(hwnd)
+                        if playing and _spotify_track_matches(track, search_query):
+                            return True, track
+                        break
         except Exception as e:
             print(f"[Spotify UIA] Search click warning: {e}")
+        # Never fall back to transport Play/Next/Spacebar for a specific search query: that replays or skips the OLD song!
+        return False, ""
 
     # 2. Try clicking the transport bar Play button via UIA or pressing Spacebar inside Spotify
     try:
@@ -1538,9 +1633,156 @@ def _trigger_spotify_window_play(hwnd: int, search_query: str = "") -> tuple[boo
     return _is_spotify_playing(hwnd)
 
 
+def _ensure_spotify_window() -> tuple[int | None, bool]:
+    """Focuses an existing Spotify window or launches Spotify and waits until its window appears."""
+    was_running = _spotify_running()
+    hwnd, _ = _find_app_window("spotify")
+    if not hwnd:
+        os.startfile("spotify:")
+        for _ in range(30):
+            time.sleep(0.25)
+            hwnd, _ = _find_app_window("spotify")
+            if hwnd:
+                break
+        if hwnd:
+            time.sleep(0.8 if was_running else 2.6)
+    if hwnd:
+        _force_foreground_window(hwnd)
+        time.sleep(0.2)
+    return hwnd, was_running
+
+
+def _spotify_ui_search(hwnd: int, query: str) -> bool:
+    """
+    Types `query` directly into Spotify Desktop's search input via UIA or Ctrl+L/Ctrl+K.
+    Modern Windows Spotify Desktop silently ignores `spotify:search:` URI launches when already open.
+    Returns True if the search input was focused and submitted.
+    """
+    import pyperclip
+    import win32gui
+
+    _force_foreground_window(hwnd)
+    time.sleep(0.18)
+    win_rect = win32gui.GetWindowRect(hwnd)
+    focused_search = False
+
+    # 1. Prefer clicking Spotify's visible search EditControl directly via UIA
+    try:
+        import uiautomation as auto
+        with auto.UIAutomationInitializerInThread():
+            root = auto.ControlFromHandle(hwnd)
+            search_edit = None
+            search_nav = None
+            for ctrl, _ in auto.WalkControl(root, maxDepth=12):
+                if ctrl.IsOffscreen:
+                    continue
+                r = ctrl.BoundingRectangle
+                if r.width() <= 0 or r.height() <= 0:
+                    continue
+                name_l = (ctrl.Name or "").strip().lower()
+                if ctrl.ControlType in (auto.ControlType.EditControl, auto.ControlType.ComboBoxControl):
+                    if ("search" in name_l or "what do you want to play" in name_l
+                            or r.top < win_rect[1] + 140):
+                        search_edit = ctrl
+                        break
+                elif search_nav is None and ctrl.ControlType in (
+                    auto.ControlType.ButtonControl,
+                    auto.ControlType.HyperlinkControl,
+                    auto.ControlType.TabItemControl,
+                ) and name_l in ("search", "search spotify"):
+                    search_nav = ctrl
+
+            if search_edit is None and search_nav is not None:
+                nr = search_nav.BoundingRectangle
+                pyautogui.click(int((nr.left + nr.right) / 2), int((nr.top + nr.bottom) / 2))
+                time.sleep(0.3)
+                for ctrl, _ in auto.WalkControl(root, maxDepth=12):
+                    if not ctrl.IsOffscreen and ctrl.ControlType in (
+                        auto.ControlType.EditControl,
+                        auto.ControlType.ComboBoxControl,
+                    ):
+                        r = ctrl.BoundingRectangle
+                        if r.width() > 0 and r.height() > 0:
+                            search_edit = ctrl
+                            break
+
+            if search_edit is not None:
+                er = search_edit.BoundingRectangle
+                pyautogui.click(int((er.left + er.right) / 2), int((er.top + er.bottom) / 2))
+                time.sleep(0.15)
+                focused_search = True
+    except Exception:
+        pass
+
+    # 2. Fallback: Spotify Desktop keyboard shortcut Ctrl+L focuses the top Search input directly.
+    #    CEF/Electron windows sometimes expose PaneControl/DocumentControl instead of EditControl
+    #    until accessibility hydrates, so accept Ctrl+L whenever Spotify holds foreground focus
+    #    and focus isn't stuck on a non-input Button/ListItem (in which case try Ctrl+K).
+    if not focused_search and _get_target_app_window() == hwnd:
+        pyautogui.hotkey("ctrl", "l")
+        time.sleep(0.25)
+        focused_search = True
+        try:
+            import uiautomation as auto
+            with auto.UIAutomationInitializerInThread():
+                fc = auto.GetFocusedControl()
+                if fc and fc.ControlType not in (
+                    auto.ControlType.EditControl,
+                    auto.ControlType.ComboBoxControl,
+                    auto.ControlType.DocumentControl,
+                    auto.ControlType.PaneControl,
+                    auto.ControlType.WindowControl,
+                ):
+                    pyautogui.hotkey("ctrl", "k")
+                    time.sleep(0.25)
+        except Exception:
+            pass
+
+    if not focused_search:
+        return False
+
+    # 3. Clear any prior search query, paste new query while preserving clipboard, and submit.
+    prev_clip = None
+    try:
+        prev_clip = pyperclip.paste()
+    except Exception:
+        pass
+    try:
+        pyautogui.hotkey("ctrl", "a")
+        time.sleep(0.06)
+        pyautogui.press("backspace")
+        time.sleep(0.06)
+        paste_into_focused(query)
+        time.sleep(0.12)
+        pyautogui.press("enter")
+    finally:
+        if prev_clip is not None:
+            try:
+                if pyperclip.paste() == query:
+                    pyperclip.copy(prev_clip)
+            except Exception:
+                pass
+    return True
+
+
+def search_on_spotify(query: str) -> str:
+    """Opens Spotify and types `query` into Spotify's live search bar without triggering stale playback."""
+    q = str(query or "").strip(" .,!?")
+    if not q:
+        return "What would you like me to search for on Spotify?"
+    try:
+        hwnd, _ = _ensure_spotify_window()
+        if not hwnd:
+            return f"I couldn't find or open the Spotify window to search for {q}."
+        if _spotify_ui_search(hwnd, q):
+            return f"Searched Spotify for {q}."
+        return f"I brought up Spotify, but I couldn't focus its search bar to search for {q}."
+    except Exception as e:
+        return f"Spotify search failed: {e}"
+
+
 def play_on_spotify(query: str = "") -> str:
-    """Opens Spotify and plays music. If a song/artist query is given, searches for it and plays the top match."""
-    import urllib.parse
+    """Opens Spotify and plays music. If a song/artist query is given, searches for it in the UI and plays the top match."""
     q = str(query or "").strip(" .,!?")
     generic = (
         "",
@@ -1558,8 +1800,6 @@ def play_on_spotify(query: str = "") -> str:
     )
 
     try:
-        was_running = _spotify_running()
-
         if q.lower() in generic:
             # Check if Spotify is already playing
             hwnd, _ = _find_app_window("spotify")
@@ -1569,40 +1809,30 @@ def play_on_spotify(query: str = "") -> str:
                     _force_foreground_window(hwnd)
                     return f"Spotify is already playing {current_track}."
 
-            os.startfile("spotify:")
-            # Poll until Spotify window exists
-            for _ in range(30):
-                time.sleep(0.25)
-                hwnd, _ = _find_app_window("spotify")
-                if hwnd:
-                    break
-
+            hwnd, _ = _ensure_spotify_window()
             if not hwnd:
                 _send_media_vk(0xB3, times=1)
                 return "Launched Spotify and sent play command."
 
-            # Wait for Spotify CEF UI to finish loading on cold start
-            time.sleep(0.8 if was_running else 2.6)
             playing, track = _trigger_spotify_window_play(hwnd, search_query="")
             if playing and track:
                 return f"Now playing {track} on Spotify."
             return "Opened Spotify and started playback."
 
-        # Specific song or artist search
-        os.startfile(f"spotify:search:{urllib.parse.quote(q)}")
-        hwnd = None
-        for _ in range(30):
-            time.sleep(0.25)
-            hwnd, _ = _find_app_window("spotify")
-            if hwnd:
-                break
-
-        time.sleep(2.2 if was_running else 3.8)
-        if hwnd:
-            playing, track = _trigger_spotify_window_play(hwnd, search_query=q)
-            if playing and track:
-                return f"Now playing {track} on Spotify."
-        return f"Searched Spotify for {q} and triggered playback."
+        # Specific song or artist search — use live Spotify UI search (Ctrl+L / UIA EditControl)
+        hwnd, _ = _ensure_spotify_window()
+        if not hwnd:
+            return f"I couldn't open Spotify to play {q}."
+        searched = _spotify_ui_search(hwnd, q)
+        if not searched:
+            return f"I brought up Spotify, but I couldn't focus its search bar to search for {q}."
+        time.sleep(1.6)
+        playing, track = _trigger_spotify_window_play(hwnd, search_query=q)
+        if playing and track:
+            return f"Now playing {track} on Spotify."
+        if playing:
+            return f"Started playing {q} on Spotify."
+        return f"I searched Spotify for {q}, though playback didn't start automatically - click the track to play it."
     except Exception as e:
         return f"Spotify control failed: {e}"
 

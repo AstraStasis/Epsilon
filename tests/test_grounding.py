@@ -121,11 +121,16 @@ class LatestSessionTests(Base):
         save.assert_called_once_with("my favorite color is blue")
         self.assertIn("my favorite color is blue", self.brain.memory.facts())
 
-    def test_alarm_never_changes_volume_or_claims_it_was_set(self):
-        with patch.object(self.brain, "_route") as route:
+    def test_alarm_is_really_set_and_never_changes_volume(self):
+        # Phase 12: alarms are kept with reminders and wake Epsilon from standby (they used to be refused).
+        with patch.object(self.brain, "_route") as route, patch.object(desktop, "set_system_volume") as volume:
             self.brain.process("set an alarm at 10 p.m", 1)
         route.assert_not_called()
-        self.assertIn("can't set a reliable alarm", " ".join(self.brain.tts.lines))
+        volume.assert_not_called()
+        alarms = self.brain.reminders.timers()
+        self.assertEqual(len(alarms), 1)
+        self.assertEqual(datetime.fromtimestamp(alarms[0]["trigger_time"]).strftime("%H:%M"), "22:00")
+        self.assertIn("Alarm set for 10:00 PM", " ".join(self.brain.tts.lines))
 
     def test_nightlight_does_not_change_dark_mode(self):
         with patch("epsilon.computer.open_settings_page", return_value="Opened night light settings.") as settings, \

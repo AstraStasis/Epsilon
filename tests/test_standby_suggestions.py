@@ -9,6 +9,8 @@ class StandbySuggestionTests(unittest.TestCase):
     def test_one_shot_does_not_enter_conversation(self):
         cfg = Settings.load()
         self.assertFalse(cfg.passive_on_wake)
+        cfg.passive_quiet_apps = False  # don't depend on whether a fullscreen app or a call is active right now
+        cfg.standby_suggestions = True
         runtime = Supervisor(cfg)
         runtime.ctx = Mock()
         runtime._ambient_rec = Mock()

@@ -1,5 +1,8 @@
-"""Awake-only recognition and cancellable, bounded TTS playback (Kokoro, Piper, or Pocket-TTS)."""
-from collections import defaultdict, OrderedDict
+"""Awake-only recognition and cancellable, bounded TTS playback (Kokoro, Piper, or Pocket-TTS).
+
+Playback goes to an audio sink per turn: the PC speakers/headphones, the paired phone (streamed through the
+supervisor's bridge), or both. In follow_me mode a reply plays on the device the request came from."""
+from collections import defaultdict, deque, OrderedDict
 import hashlib
 from pathlib import Path
 import queue
@@ -8,6 +11,9 @@ import time
 import re
 import numpy as np
 from .core import ROOT, Cancelled, check, current
+
+CHIME_PREFIX = "\x00chime:"
+PHONE_LEAD = 0.25  # seconds of audio kept buffered ahead on the phone
 
 
 def _load_kokoro(config):
@@ -111,10 +117,49 @@ def _expected_rate(config):
     return 24000  # Pocket-TTS and Kokoro
 
 
+CACHE_DIR = ROOT / "models" / "voices" / "cache"
+
+
+def voice_key(config):
+    """Identifies the configured voice in phrase-cache file names (a new voice never replays old audio)."""
+    voice_id = {"piper": config.piper_model,
+                "pocket": f"{config.pocket_voice}|{config.pocket_temp}|{config.pocket_quantize}"}.get(
+        config.tts_backend, config.voice)
+    key = f"{config.tts_backend}|{voice_id}|{config.voice_speed}|{_expected_rate(config)}"
+    if config.tts_backend in {"piper", "pocket"}:
+        ref = ROOT / (config.pocket_voice if config.tts_backend == "pocket" else config.piper_model)
+        if ref.is_file():
+            stat = ref.stat()
+            key += f"|{stat.st_size}|{stat.st_mtime_ns}"
+    return key
+
+
+def cache_path(key, text, folder=CACHE_DIR):
+    digest = hashlib.sha1(f"{key}|{text}".encode("utf-8")).hexdigest()[:20]
+    return Path(folder) / f"{digest}.npy"
+
+
+def cached_phrase(config, text):
+    """(float32 samples, rate) of a phrase the awake worker already synthesized in this voice, else None.
+    Lets the standby supervisor answer in the real voice without loading a TTS model."""
+    path = cache_path(voice_key(config), text, CACHE_DIR)
+    if not path.is_file():
+        return None
+    try:
+        return np.load(path).astype(np.float32, copy=False), _expected_rate(config)
+    except (OSError, ValueError):
+        return None
+
+
 class Speech:
-    def __init__(self, config, epoch, emit, playback_paused=None):
+    def __init__(self, config, epoch, emit, playback_paused=None, phone_out=None):
         self.config, self.epoch, self.emit = config, epoch, emit
         self.playback_paused = playback_paused
+        self.phone_out = phone_out          # multiprocessing queue to the supervisor's phone bridge
+        self.phone_ready = False            # a phone client is connected
+        self.sink_mode = getattr(config, "audio_sink", "follow_me")
+        self.origins = OrderedDict()        # turn -> "pc" | "phone" (where the request came from)
+        self.spoken_log = deque(maxlen=16)  # (monotonic time, text) of phrases as they start playing
         # The voice model loads (and warms up) in the background: listening and cached phrases
         # don't wait for it, and only freshly synthesized speech does.
         self.synthesize = None
@@ -132,16 +177,8 @@ class Speech:
         self.closed = threading.Event()
         self.speaking = False
         # Short fixed phrases ("Right away, sir.") are synthesized once and replayed instantly.
-        voice_id = {"piper": config.piper_model,
-                    "pocket": f"{config.pocket_voice}|{config.pocket_temp}|{config.pocket_quantize}"}.get(
-            config.tts_backend, config.voice)
-        self.voice_key = f"{config.tts_backend}|{voice_id}|{config.voice_speed}|{self.rate}"
-        if config.tts_backend in {"piper", "pocket"}:
-            ref = ROOT / (config.pocket_voice if config.tts_backend == "pocket" else config.piper_model)
-            if ref.is_file():
-                stat = ref.stat()
-                self.voice_key += f"|{stat.st_size}|{stat.st_mtime_ns}"
-        self.cache_dir = ROOT / "models" / "voices" / "cache"
+        self.voice_key = voice_key(config)
+        self.cache_dir = CACHE_DIR
         self.memory = OrderedDict()
         self.warm_list = []
         self.threads = [threading.Thread(target=self._load, daemon=True),
@@ -190,6 +227,52 @@ class Speech:
 
     def bind(self, turn):
         self.local.turn = turn
+
+    # ------------------------------------------------------------------ audio sinks
+    def set_origin(self, turn, origin):
+        """Remember which device a request came from, so follow_me answers on that device."""
+        origins = getattr(self, "origins", None)
+        if origins is None:
+            return
+        origins[turn] = "phone" if origin == "phone" else "pc"
+        while len(origins) > 64:
+            origins.popitem(last=False)
+
+    def sinks(self, turn):
+        mode = getattr(self, "sink_mode", "pc")
+        target = getattr(self, "origins", {}).get(turn, "pc") if mode == "follow_me" else mode
+        if target in ("phone", "both") and not (getattr(self, "phone_ready", False) and getattr(self, "phone_out", None)):
+            target = "pc"  # no phone connected: never go silent
+        return {"pc": {"pc"}, "phone": {"phone"}}.get(target, {"pc", "phone"})
+
+    def _to_phone(self, message):
+        out = getattr(self, "phone_out", None)
+        if out is None:
+            return
+        from .core import put_latest
+        put_latest(out, message)
+
+    def recent_text(self, seconds=10.0):
+        """What Epsilon has been saying recently (for recognizing its own voice picked up by the mic)."""
+        now = time.monotonic()
+        parts = [text for at, text in list(getattr(self, "spoken_log", ())) if now - at <= seconds]
+        with self.lock:
+            parts += list(self.partial.values())
+        return " ".join(parts)
+
+    def enqueue_chime(self, kind, turn=None):
+        """A short synthesized cue through the normal pipeline (so it is cancellable and follows the sink)."""
+        if not getattr(self.config, "hud_chimes", True):
+            return
+        turn = getattr(self.local, "turn", current(self.epoch)) if turn is None else turn
+        check(self.epoch, turn)
+        with self.lock:
+            self.pending[turn] += 1
+        try:
+            self._put(self.text, (turn, CHIME_PREFIX + kind), turn)
+        except Cancelled:
+            self._done(turn)
+            raise
 
     def enqueue_sentence(self, text, turn=None):
         turn = getattr(self.local, "turn", current(self.epoch)) if turn is None else turn
@@ -249,8 +332,7 @@ class Speech:
         self.warm_list = list(self.warm_list) + [p for p in phrases if p and len(p) <= self.CACHE_MAX_CHARS]
 
     def _cache_path(self, text):
-        digest = hashlib.sha1(f"{self.voice_key}|{text}".encode("utf-8")).hexdigest()[:20]
-        return self.cache_dir / f"{digest}.npy"
+        return cache_path(self.voice_key, text, self.cache_dir)
 
     def _cached(self, text):
         if self.memory is None or len(text) > self.CACHE_MAX_CHARS:
@@ -321,6 +403,12 @@ class Speech:
             try:
                 check(self.epoch, turn)
                 started = time.monotonic()
+                if text.startswith(CHIME_PREFIX):
+                    from .chimes import tone
+                    self._put(self.audio, (turn, text, tone(text[len(CHIME_PREFIX):], self.rate), False), turn)
+                    self._put(self.audio, (turn, text, None, True), turn)
+                    handed_off = True
+                    continue
                 cached = self._cached(text)
                 if cached is not None:
                     for i in range(0, len(cached), self.rate // 2):
@@ -357,10 +445,19 @@ class Speech:
     def _play(self):
         import sounddevice as sd
         stream = None
-        stream_turn = None
+        active = None          # turn currently playing (on the PC stream, the phone, or both)
+        phone_used = False
+        phone_clock = 0.0      # when the phone will have played everything sent (phone-only pacing)
+        last_text = None
 
-        def close_stream(abort=False):
-            nonlocal stream, stream_turn
+        def open_stream():
+            nonlocal stream
+            stream = sd.OutputStream(samplerate=self.rate, channels=1, dtype="float32",
+                                     blocksize=self.block, latency="low", device=self.config.output_device)
+            stream.start()
+
+        def close_pc(abort):
+            nonlocal stream
             if stream is not None:
                 try:
                     stream.abort() if abort else stream.stop()
@@ -371,64 +468,96 @@ class Speech:
                 except Exception:
                     pass
                 stream = None
+
+        def finish(abort=False):
+            nonlocal active, phone_used, last_text
+            close_pc(abort)
+            if phone_used and active is not None:
+                self._to_phone(("flush" if abort else "end", active))
             if self.speaking:
-                turn_out = stream_turn if stream_turn is not None else current(self.epoch)
+                turn_out = active if active is not None else current(self.epoch)
                 self.speaking = False
                 self.emit("speaking", turn_out, False)
                 self.emit("volume", turn_out, 0.0)
-            stream_turn = None
+            active, phone_used, last_text = None, False, None
 
         try:
             while not self.closed.is_set():
                 try:
                     turn, text, samples, final = self.audio.get(timeout=0.1)
                 except queue.Empty:
-                    if stream is not None:
-                        close_stream(abort=False)
+                    if active is not None:
+                        finish(abort=False)
                     continue
+                cue = text.startswith(CHIME_PREFIX)
                 if final:
-                    if current(self.epoch) == turn:
+                    if current(self.epoch) == turn and not cue:
                         with self.lock:
                             self.delivered[turn].append(text)
                             self.partial.pop(turn, None)
                     self._done(turn)
-                    if stream is not None and self.audio.empty() and not self.busy(turn):
-                        close_stream(abort=False)
+                    if active is not None and self.audio.empty() and not self.busy(turn):
+                        finish(abort=False)
                     continue
                 try:
                     check(self.epoch, turn)
-                    if stream is not None and stream_turn != turn:
-                        close_stream(abort=True)
-                    if stream is None:
-                        stream = sd.OutputStream(samplerate=self.rate, channels=1, dtype="float32",
-                                                 blocksize=self.block, latency="low", device=self.config.output_device)
-                        stream.start()
-                        stream_turn = turn
+                    if active is not None and active != turn:
+                        finish(abort=True)
+                    sinks = self.sinks(turn)
+                    if "pc" in sinks and stream is None:
+                        open_stream()
+                    elif "pc" not in sinks and stream is not None:
+                        close_pc(abort=False)  # handed off to the phone mid-reply
+                    if active is None:
+                        active, phone_clock = turn, time.monotonic()
                         self.speaking = True
                         self.emit("speaking", turn, True)
                         self.emit("metric", turn, {"first_audio_at": time.monotonic()})
-                    with self.lock:
-                        self.partial[turn] = text
+                    if not cue and text != last_text:
+                        last_text = text
+                        self.spoken_log.append((time.monotonic(), text))
+                        with self.lock:
+                            self.partial[turn] = text
+                    phone = "phone" in sinks
+                    if phone:
+                        phone_used = True
+                        pcm = (np.clip(samples, -1, 1) * 32767).astype(np.int16).tobytes()
+                        self._to_phone(("audio", turn, self.rate, pcm))
                     for i in range(0, len(samples), self.block):
                         check(self.epoch, turn)
                         if self.playback_paused is not None and self.playback_paused.is_set():
-                            stream.stop()
+                            paused_at = time.monotonic()
+                            if stream is not None:
+                                stream.stop()
+                            if phone:
+                                self._to_phone(("pause", turn))
                             while self.playback_paused.is_set() and not self.closed.wait(0.02):
                                 check(self.epoch, turn)
                             check(self.epoch, turn)
-                            stream.start()
+                            if stream is not None:
+                                stream.start()
+                            if phone:
+                                self._to_phone(("resume", turn))
+                                phone_clock += time.monotonic() - paused_at
                             self.emit("speaking", turn, True)
                         block = samples[i:i+self.block]
-                        stream.write(block.reshape(-1, 1))
+                        if stream is not None:
+                            stream.write(block.reshape(-1, 1))
+                        else:
+                            # Phone only: pace like real playback so interruption and 'heard' stay truthful.
+                            phone_clock = max(phone_clock, time.monotonic() - PHONE_LEAD) + len(block) / self.rate
+                            delay = phone_clock - time.monotonic() - PHONE_LEAD
+                            if delay > 0:
+                                time.sleep(delay)
                         if i % (self.block * 3) == 0:
                             self.emit("volume", turn, float(np.sqrt(np.mean(block**2))) * 10000)
                 except Cancelled:
-                    close_stream(abort=True)
+                    finish(abort=True)
                 except Exception as exc:
                     self.emit("error", turn, f"Audio output: {exc}")
-                    close_stream(abort=True)
+                    finish(abort=True)
         finally:
-            close_stream(abort=True)
+            finish(abort=True)
 
     def close(self):
         self.closed.set()
@@ -438,6 +567,8 @@ class Recognizer:
     def __init__(self, config):
         self.wake_model_path = ROOT / config.wake_model
         self.command_model = None
+        self.guardrails = getattr(config, "stt_preprocess", True)
+        self.last = {}
         # Register PyTorch's bundled CUDA DLL directory without waiting for `import torch`.
         import importlib.util
         import os
@@ -485,10 +616,41 @@ class Recognizer:
         audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
         if not audio.size or np.max(np.abs(audio)) < .002:
             return ""
+        from .audio_dsp import WHISPER_PROMPT, is_hallucination, prepare_for_stt, strip_hallucinations, voiced_ratio
+        guard = getattr(self, "guardrails", False)
+        voiced = voiced_ratio(audio)
         # The supervisor already segments speech. A second VAD pass can trim
         # the quiet onset again, materially changing a short imperative.
-        segments, _ = self.model.transcribe(audio, language="en", beam_size=3, temperature=0.0,
-                                            condition_on_previous_text=False, vad_filter=False)
-        text = " ".join(s.text.strip() for s in segments
-                        if s.no_speech_prob < 0.60 and s.avg_logprob > -0.95).strip()
+        options = dict(language="en", beam_size=3, temperature=0.0, condition_on_previous_text=False, vad_filter=False)
+        if guard:
+            audio = prepare_for_stt(audio)  # 80 Hz high-pass + -16 dBFS active-speech level
+            options.update(no_speech_threshold=0.45, log_prob_threshold=-0.75, compression_ratio_threshold=2.2,
+                           initial_prompt=WHISPER_PROMPT)
+            if len(audio) > 16000 * 2.5:  # silence hallucinations appear on clips > 2.5 s too
+                options.update(word_timestamps=True, hallucination_silence_threshold=1.5)
+        segments, _ = self.model.transcribe(audio, **options)
+        kept, dropped = [], []
+        for s in segments:
+            if s.no_speech_prob >= 0.60 or s.avg_logprob <= -0.95:
+                continue
+            seg_text = s.text.strip()
+            if guard:
+                if (s.no_speech_prob > 0.45 and s.avg_logprob < -0.75) or s.compression_ratio > 2.2:
+                    dropped.append(seg_text[:40])
+                    continue
+                if is_hallucination(seg_text, voiced, s.avg_logprob):
+                    dropped.append(seg_text[:40])
+                    continue
+                seg_text, stripped_n = strip_hallucinations(seg_text)
+                if stripped_n:
+                    dropped.append("trailing_boilerplate")
+                if not seg_text or is_hallucination(seg_text, voiced, s.avg_logprob):
+                    continue
+            kept.append(seg_text)
+        self.last = {"voiced_ratio": round(voiced, 2), "hallucinations_dropped": len(dropped)}
+        text = " ".join(kept).strip()
+        if guard and text:
+            text, extra = strip_hallucinations(text)
+            if extra:
+                self.last["hallucinations_dropped"] += extra
         return self._check_media_verb(pcm, text) if text and len(audio) <= 16000 * 5 else text

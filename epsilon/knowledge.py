@@ -224,6 +224,90 @@ def home_country():
     return ""
 
 
+WEATHER_CODES = ((0, "clear skies"), (1, "mostly clear skies"), (2, "partly cloudy skies"), (3, "overcast skies"),
+                 (48, "fog"), (57, "drizzle"), (67, "rain"), (77, "snow"), (82, "rain showers"),
+                 (86, "snow showers"), (99, "thunderstorms"))
+
+
+def describe_weather_code(code):
+    """WMO weather interpretation code -> words (Open-Meteo uses WMO codes)."""
+    try:
+        code = int(code)
+    except (TypeError, ValueError):
+        return ""
+    return next((words for limit, words in WEATHER_CODES if code <= limit), "")
+
+
+_PLACE_PREFIX = re.compile(r"^(?:metro(?:politan)?|greater|city of|downtown|central|the)\s+", re.I)
+_PLACE_SUFFIX = re.compile(r"\s+(?:city|metro(?:politan)? area|region|province|area)$", re.I)
+
+
+def place_candidates(location):
+    """Names to try with Open-Meteo's geocoder, which matches one place name, not 'Region, Country' text:
+    'Metro Manila, Philippines' -> ['Metro Manila, Philippines', 'Metro Manila', 'Manila'] plus the hint
+    ['philippines'] used to pick the right country among same-named places."""
+    text = " ".join(str(location or "").split()).strip(" .,")
+    parts = [p.strip() for p in text.split(",") if p.strip()]
+    head = parts[0] if parts else text
+    core = _PLACE_SUFFIX.sub("", _PLACE_PREFIX.sub("", head)).strip()
+    names = list(dict.fromkeys(n for n in (text, head, core) if n))
+    return names, [p.lower() for p in parts[1:]]
+
+
+def _pick_place(results, hints):
+    if not results:
+        return None
+    if hints:
+        for place in results:
+            fields = " ".join(str(place.get(k, "")) for k in ("country", "country_code", "admin1", "admin2")).lower()
+            if any(h in fields for h in hints):
+                return place
+    return results[0]
+
+
+def weather_sentence(info):
+    """One spoken sentence from weather() output."""
+    sky = f" with {info['sky']}" if info.get("sky") else ""
+    text = f"It's currently {info['temp']} degrees{sky} in {info['place']}"
+    if info.get("high") is not None and info.get("low") is not None:
+        text += f", with a high of {info['high']} and a low of {info['low']}"
+    if info.get("rain_chance") is not None:
+        text += f" and a {info['rain_chance']} percent chance of rain"
+    return text + "."
+
+
+def weather(location, timeout=3.0):
+    """Current conditions and today's range for a city, from Open-Meteo (no API key; only the city name and
+    its coordinates leave the PC). Returns {place, temp, high, low, rain_chance, sky} or None."""
+    if not str(location or "").strip():
+        return None
+    names, hints = place_candidates(location)
+    try:
+        with _client(timeout) as client:
+            place = None
+            for name in names:  # 'Metro Manila, Philippines' finds nothing; 'Manila' does
+                found = client.get("https://geocoding-api.open-meteo.com/v1/search",
+                                   params={"name": name, "count": 10, "language": "en", "format": "json"}).json()
+                place = _pick_place(found.get("results") or [], hints)
+                if place:
+                    break
+            if not place:
+                return None
+            data = client.get("https://api.open-meteo.com/v1/forecast", params={
+                "latitude": place["latitude"], "longitude": place["longitude"], "timezone": "auto",
+                "current": "temperature_2m,weather_code", "forecast_days": 1,
+                "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max"}).json()
+        current = data.get("current", {})
+        daily = data.get("daily", {})
+        first = lambda key: (daily.get(key) or [None])[0]  # noqa: E731
+        return {"place": place.get("name", location), "temp": current.get("temperature_2m"),
+                "high": first("temperature_2m_max"), "low": first("temperature_2m_min"),
+                "rain_chance": first("precipitation_probability_max"),
+                "sky": describe_weather_code(current.get("weather_code"))}
+    except Exception:
+        return None
+
+
 def holiday_source(country, day, timeout=3.0):
     """Public holidays around a date from the Nager.Date public-holiday dataset."""
     if not country:

@@ -27,3 +27,12 @@ soundcard>=0.4.3
 google-api-python-client>=2.150
 google-auth-oauthlib>=1.2
 google-auth-httplib2>=0.2
+# Phone bridge (Tailscale + PWA); segno only draws the pairing QR code in the terminal
+fastapi>=0.110
+uvicorn>=0.29
+websockets>=12.0
+segno>=1.6
+# Optional system tray icon (Wake / Standby / Mute mic / Logs / Restart / Quit); Epsilon runs without it
+pystray>=0.19
+# Local notes Q&A ("notes_folders"): PDF text for the notes indexer process
+pypdf>=5.0

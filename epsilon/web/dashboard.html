@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#090d14">
+<meta name="color-scheme" content="dark">
+<title>Epsilon Control Center</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="dashboard.css">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="dot" id="stateDot"></span>
+    <div>
+      <h1>Epsilon Control Center</h1>
+      <div class="sub" id="statusLine">Connecting…</div>
+    </div>
+  </div>
+  <div class="row">
+    <button id="refreshBtn" class="primary">Refresh</button>
+    <a href="/">Phone View</a>
+  </div>
+</header>
+
+<section id="authBanner" class="card hidden">
+  <h2>Authentication</h2>
+  <p class="muted">Pair this browser on <a href="/">the main page</a> or paste a paired bearer token.</p>
+  <div class="row">
+    <input id="tokenInput" type="password" placeholder="Bearer token">
+    <button id="saveTokenBtn" class="primary">Connect</button>
+  </div>
+</section>
+
+<main class="grid">
+  <section class="card">
+    <h2>System &amp; State</h2>
+    <div id="sysMetrics" class="muted">Loading…</div>
+    <div class="row mt-10">
+      <button data-ctrl="wake">Wake</button>
+      <button data-ctrl="standby">Standby</button>
+      <button data-ctrl="sentry_toggle" id="sentryBtn">Toggle Sentry</button>
+      <button data-ctrl="lock">Lock PC</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Active Watchers &amp; Reminders</h2>
+    <ul id="watchersList" class="list"><li class="muted">None</li></ul>
+  </section>
+
+  <section class="card">
+    <h2>Memory Search</h2>
+    <div class="row mb-8">
+      <input id="memQuery" class="grow" type="text" placeholder="Search memories…">
+      <button id="memSearchBtn">Search</button>
+    </div>
+    <ul id="memList" class="list"><li class="muted">Enter a query to browse stored facts.</li></ul>
+  </section>
+
+  <section class="card">
+    <h2>Tab Workspaces &amp; Workflows</h2>
+    <ul id="wsList" class="list"><li class="muted">None saved yet.</li></ul>
+  </section>
+
+  <section class="card">
+    <h2>Hardware &amp; Desk Telemetry</h2>
+    <div id="hwInfo" class="muted">No ESP32 bridge connected.</div>
+  </section>
+
+  <section class="card">
+    <h2>Recent Transcript &amp; Sentry</h2>
+    <ul id="logList" class="list"><li class="muted">Waiting for updates…</li></ul>
+  </section>
+</main>
+<script src="dashboard.js"></script>
+</body>
+</html>

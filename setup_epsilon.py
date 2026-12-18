@@ -25,6 +25,19 @@ def main():
                 if not resolved.is_relative_to(models.resolve()):
                     raise ValueError("Unsafe path in wake model archive")
             source.extractall(models)
+    # Small CPU models for smart end-of-turn detection and voice ID (both optional, off by default).
+    for folder, name, url in (
+            ("smart-turn", "smart-turn-v3.2-cpu.onnx",       # pipecat smart-turn v3.2, BSD-2-Clause
+             "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/main/smart-turn-v3.2-cpu.onnx"),
+            ("speaker-id", "voxceleb_resnet34_LM.onnx",      # WeSpeaker ResNet34-LM, CC-BY-4.0
+             "https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM/resolve/main/voxceleb_resnet34_LM.onnx")):
+        path = models / folder / name
+        if not path.is_file():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            print(f"Downloading {name}...")
+            partial = path.with_suffix(".part")
+            urllib.request.urlretrieve(url, partial)
+            partial.replace(path)
     print("Wake listener installed. Run main.py --diagnose to check the existing speech stack.")
 
 

@@ -3,9 +3,9 @@ from collections import deque
 import re
 import time
 
-GROUP_ON = re.compile(r"\b(?:enable|turn on|start|switch to|activate|enter|go to|go into)\s+group mode\b|"
-                      r"\bgroup mode on\b|^group mode$|\bi'?m with (?:my |some )?friends\b|\bwe(?:'re| are) in a group\b", re.I)
-GROUP_OFF = re.compile(r"\b(?:disable|turn off|stop|end|exit|leave|quit)\s+group mode\b|\bgroup mode off\b|"
+GROUP_ON = re.compile(r"\b(?:enable|turn on|start|switch to|activate|enter|go to|go into)\s+group\s*(?:mode|ode|old|hold)\b|"
+                      r"\bgroup\s*(?:mode|ode|old|hold)\s+on\b|^group\s*(?:mode|ode)$|\bi'?m with (?:my |some )?friends\b|\bwe(?:'re| are) in a group\b", re.I)
+GROUP_OFF = re.compile(r"\b(?:disable|turn off|stop|end|exit|leave|quit)\s+group\s*(?:mode|ode|old|hold)\b|\bgroup\s*(?:mode|ode|old|hold)\s+off\b|"
                        r"\bsolo mode\b|\bit'?s just me(?: now)?\b|\bjust me now\b", re.I)
 CALL_ON = re.compile(r"\b(?:join|listen to|listen in(?: on)?|hear|tune into|tune in to)\s+(?:the |my |our |this )?"
                      r"(?:discord(?: call)?|call|voice chat|vc|voice channel|meeting)\b", re.I)

@@ -561,6 +561,27 @@ class GoogleApps:
             return Result(True, f"Archived the email from {chosen['from']}.", True)
         return self._run(run)
 
+    # -------------------------------------------------------------- read-only helpers (briefings, watchers)
+    # Not planner tools: only names listed in agent.DOMAINS are offered to the model.
+    def unread_count(self, limit=20):
+        """Unread inbox messages (capped at limit). Raises NotConnected when Google isn't set up."""
+        refs = self._service("gmail", "v1").users().messages().list(
+            userId="me", q="is:unread in:inbox", maxResults=limit).execute().get("messages", [])
+        return len(refs)
+
+    def messages_after(self, query, after, limit=5):
+        """[{id, from, subject}] matching a Gmail query and newer than epoch seconds `after`."""
+        api = self._service("gmail", "v1").users().messages()
+        q = f"{clean_query(query)} after:{int(after)}".strip()
+        found = []
+        for ref in api.list(userId="me", q=q, maxResults=limit).execute().get("messages", []):
+            message = api.get(userId="me", id=ref["id"], format="metadata",
+                              metadataHeaders=["From", "Subject"]).execute()
+            headers = {h["name"].lower(): h["value"] for h in message.get("payload", {}).get("headers", [])}
+            found.append({"id": ref["id"], "from": _sender_name(headers.get("from")),
+                          "subject": headers.get("subject") or "no subject"})
+        return found
+
     # -------------------------------------------------------------- tasks
     def tasks_list(self):
         """List open Google Tasks in the default list."""

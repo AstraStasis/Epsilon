@@ -125,7 +125,7 @@ class BrainFixTests(unittest.TestCase):
         # ("check my email" now reads the inbox directly, so a planner-routed request is used here.)
         with patch.object(self.brain, "_llm_try_dispatch_tool", return_value="2 files. 1: notes.txt. 2: report.docx."):
             self.brain.process("list the files in my downloads folder", 1)
-        self.assertEqual(self.brain.tts.messages, ["2 files.", "1: notes.txt.", "2: report.docx."])
+        self.assertEqual(self.brain.tts.messages, ["On it, sir.", "2 files.", "1: notes.txt.", "2: report.docx."])
 
     def test_self_knowledge_mentions_discord_audio_truthfully(self):
         system = self.brain._build_messages()[0]["content"]

@@ -5,7 +5,9 @@ from epsilon.runtime import Supervisor
 
 
 class WakeTests(unittest.TestCase):
-    def test_speaker_playback_and_echo_tail_never_create_capture(self):
+    def test_speaker_playback_and_echo_tail_never_pause_or_commit_capture(self):
+        # Phase 6: speech during speaker playback is captured (for barge-in by name) but never pauses the
+        # reply or commits a capture before the worker has judged whether it was Epsilon's own voice.
         from unittest.mock import Mock, patch
         runtime = Supervisor(Settings(audio_mode="speakers"))
         runtime.mode = "awake"
@@ -18,7 +20,6 @@ class WakeTests(unittest.TestCase):
                 runtime.speaking, runtime.speaking_until = speaking, tail
                 for _ in range(30):
                     runtime._audio(voice)
-                self.assertFalse(runtime.segmenter.active)
                 self.assertFalse(runtime.playback_paused.is_set())
                 self.assertEqual(runtime.capture_id.value, 0)
         self.assertTrue(runtime.commands.empty())

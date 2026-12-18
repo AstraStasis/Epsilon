@@ -9,6 +9,7 @@ import re
 import sqlite3
 import threading
 import time
+from . import notes
 from .core import ROOT
 from .knowledge import COMMON, TIME_SENSITIVE, fold
 
@@ -21,7 +22,22 @@ CREATE TABLE IF NOT EXISTS episodes (id INTEGER PRIMARY KEY, summary TEXT, start
 CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(summary);
 CREATE TABLE IF NOT EXISTS facts (id INTEGER PRIMARY KEY, text TEXT, origin TEXT, created REAL);
 CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(text);
+CREATE TABLE IF NOT EXISTS typed_memory (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    content TEXT NOT NULL,
+    entities TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL DEFAULT 'conversation',
+    confidence REAL NOT NULL DEFAULT 0.9,
+    supersedes INTEGER,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL,
+    expires_at REAL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS typed_memory_fts USING fts5(content, entities);
 """
+
+MEMORY_KINDS = frozenset({"user_fact", "episode", "task", "verified_knowledge", "document_chunk"})
 
 
 def _terms(text):
@@ -31,6 +47,11 @@ def _terms(text):
 def _match(text):
     words = [w.replace('"', "") for w in _terms(text)[:14]]
     return " OR ".join(f'"{w}"' for w in words if w)
+
+
+def _note_terms(text):
+    """Search terms for notes: also short numbers ('chapter 4', 'lecture 17'), which matter in study material."""
+    return list(dict.fromkeys(_terms(text) + re.findall(r"\b\d{1,2}\b", fold(text))))
 
 
 def overlap(query, text):
@@ -63,7 +84,7 @@ class LongTermMemory:
         self.path = path or ROOT / "memory.db"
         self.lock = threading.Lock()
         self.db = sqlite3.connect(str(self.path), check_same_thread=False)
-        self.db.executescript(SCHEMA)
+        self.db.executescript(SCHEMA + notes.SCHEMA)
         self.db.commit()
 
     def close(self):
@@ -185,6 +206,203 @@ class LongTermMemory:
                     removed += 1
             self.db.commit()
         return removed
+
+    # ------------------------------------------------------------------ the owner's notes (Phase 12, notes.py)
+    def search_notes(self, query, limit=4, per_file=2):
+        """Note chunks relevant to the query, best first: {path, page, section, text, mtime, score}.
+
+        The index is filled by notes.py's indexer process; it is empty when no notes folder is configured."""
+        wanted = [w.replace('"', "") for w in _note_terms(query)[:16]]
+        expression = " OR ".join(f'"{w}"' for w in wanted if w)
+        if not expression:
+            return []
+        with self.lock:
+            try:
+                rows = self.db.execute(
+                    "SELECT c.id, f.path, f.mtime, c.page, c.section, c.text, note_fts.name, bm25(note_fts) "
+                    "FROM note_fts JOIN note_chunks c ON c.id = note_fts.rowid JOIN note_files f ON f.id = c.file_id "
+                    "WHERE note_fts MATCH ? ORDER BY bm25(note_fts) LIMIT 30", (expression,)).fetchall()
+            except sqlite3.Error:
+                return []
+        found = []
+        for chunk_id, path, mtime, page, section, text, name, rank in rows:
+            have = set(_note_terms(f"{name} {section or ''} {text}"))
+            score = len(set(wanted) & have) / len(set(wanted))
+            if score >= 0.3:
+                found.append({"id": chunk_id, "path": path, "mtime": mtime, "page": page, "section": section or "",
+                              "text": text, "score": round(score, 2), "rank": rank})
+        found.sort(key=lambda hit: (-hit["score"], hit["rank"]))
+        picked, per = [], {}
+        for hit in found:
+            if per.get(hit["path"], 0) < per_file:
+                per[hit["path"]] = per.get(hit["path"], 0) + 1
+                picked.append(hit)
+            if len(picked) >= limit:
+                break
+        return picked
+
+    def notes_status(self):
+        with self.lock:
+            return notes.status(self.db)
+
+    # ------------------------------------------------------------------ unified typed memory API
+    def put_typed(self, kind, content, *, entities=(), source="conversation", confidence=0.9,
+                  supersedes=None, ttl_seconds=None, now=None):
+        """Stores a typed memory record (`user_fact`, `episode`, `task`, `verified_knowledge`, `document_chunk`)."""
+        kind = str(kind or "").strip().lower()
+        if kind not in MEMORY_KINDS:
+            raise ValueError(f"Unsupported memory kind: {kind!r}")
+        text = re.sub(r"\s+", " ", str(content or "")).strip()
+        if not text:
+            return None
+        ts = time.time() if now is None else float(now)
+        expires = (ts + float(ttl_seconds)) if ttl_seconds is not None else None
+        ent_list = [str(e).strip() for e in (entities or ()) if str(e).strip()]
+        ent_json = json.dumps(ent_list, ensure_ascii=False)
+        conf = max(0.0, min(1.0, float(confidence)))
+        with self.lock:
+            if supersedes is not None:
+                self.db.execute("UPDATE typed_memory SET active = 0 WHERE id = ?", (int(supersedes),))
+            cur = self.db.execute(
+                "INSERT INTO typed_memory (kind, content, entities, source, confidence, supersedes, active, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)",
+                (kind, text[:4000], ent_json, str(source or "conversation")[:80], conf,
+                 int(supersedes) if supersedes is not None else None, ts, expires),
+            )
+            row_id = cur.lastrowid
+            self.db.execute(
+                "INSERT INTO typed_memory_fts (rowid, content, entities) VALUES (?, ?, ?)",
+                (row_id, text[:4000], " ".join(ent_list)),
+            )
+            self.db.commit()
+            return row_id
+
+    def supersede(self, old_id, new_content, *, source="conversation", confidence=0.95, entities=None, now=None):
+        """Marks `old_id` inactive and inserts a superseding typed record with provenance link."""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT kind, entities FROM typed_memory WHERE id = ?", (int(old_id),)
+            ).fetchone()
+        if not row:
+            return None
+        kind, old_ent_json = row
+        if entities is None:
+            try:
+                entities = json.loads(old_ent_json or "[]")
+            except ValueError:
+                entities = []
+        return self.put_typed(
+            kind, new_content, entities=entities, source=source,
+            confidence=confidence, supersedes=int(old_id), now=now,
+        )
+
+    def delete_typed(self, row_id):
+        with self.lock:
+            cur = self.db.execute("DELETE FROM typed_memory WHERE id = ?", (int(row_id),))
+            self.db.execute("DELETE FROM typed_memory_fts WHERE rowid = ?", (int(row_id),))
+            self.db.commit()
+            return cur.rowcount > 0
+
+    def query_typed(self, query="", *, kind=None, limit=10, include_expired=False,
+                    include_superseded=False, now=None):
+        """Searches typed memory via FTS5 (or lists most recent when `query` is empty)."""
+        ts = time.time() if now is None else float(now)
+        lim = max(1, min(100, int(limit or 10)))
+        clauses, params = [], []
+        if not include_superseded:
+            clauses.append("m.active = 1")
+        if not include_expired:
+            clauses.append("(m.expires_at IS NULL OR m.expires_at > ?)")
+            params.append(ts)
+        if kind:
+            clauses.append("m.kind = ?")
+            params.append(str(kind).strip().lower())
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        expr = _match(query) if str(query or "").strip() else ""
+        with self.lock:
+            if expr:
+                sql = (
+                    "SELECT m.id, m.kind, m.content, m.entities, m.source, m.confidence, "
+                    "m.supersedes, m.active, m.created_at, m.expires_at "
+                    "FROM typed_memory_fts f JOIN typed_memory m ON m.id = f.rowid "
+                    f"{where + (' AND ' if where else 'WHERE ')}typed_memory_fts MATCH ? "
+                    "ORDER BY bm25(typed_memory_fts), m.created_at DESC LIMIT ?"
+                )
+                rows = self.db.execute(sql, (*params, expr, lim)).fetchall()
+            else:
+                sql = (
+                    "SELECT m.id, m.kind, m.content, m.entities, m.source, m.confidence, "
+                    "m.supersedes, m.active, m.created_at, m.expires_at "
+                    f"FROM typed_memory m {where} ORDER BY m.created_at DESC, m.id DESC LIMIT ?"
+                )
+                rows = self.db.execute(sql, (*params, lim)).fetchall()
+        out = []
+        for r in rows:
+            try:
+                ents = json.loads(r[3] or "[]")
+            except ValueError:
+                ents = []
+            out.append({
+                "id": r[0], "kind": r[1], "content": r[2], "entities": ents,
+                "source": r[4], "confidence": r[5], "supersedes": r[6],
+                "active": bool(r[7]), "created_at": r[8], "expires_at": r[9],
+            })
+        return out
+
+    def import_legacy_json(self, path, *, kind="user_fact", source="legacy_json"):
+        """Non-destructively imports entries from a legacy JSON file (e.g. memory.json) into typed_memory."""
+        from pathlib import Path
+        p = Path(path)
+        if not p.is_file():
+            return 0
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return 0
+        existing = {fold(item["content"]) for item in self.query_typed(limit=500, include_expired=True)}
+        items = []
+        if isinstance(data, list):
+            for entry in data:
+                if isinstance(entry, str):
+                    items.append(entry)
+                elif isinstance(entry, dict):
+                    txt = entry.get("text") or entry.get("fact") or entry.get("content") or ""
+                    if txt:
+                        items.append(str(txt))
+        elif isinstance(data, dict):
+            for k, v in data.items():
+                if isinstance(v, (str, int, float)) and str(v).strip():
+                    items.append(f"{k}: {v}")
+        imported = 0
+        for txt in items:
+            if fold(txt) and fold(txt) not in existing:
+                if self.put_typed(kind, txt, source=source, confidence=0.95):
+                    existing.add(fold(txt))
+                    imported += 1
+        return imported
+
+    def delete_fact_by_id(self, row_id):
+        with self.lock:
+            cur = self.db.execute("DELETE FROM facts WHERE id = ?", (int(row_id),))
+            self.db.execute("DELETE FROM facts_fts WHERE rowid = ?", (int(row_id),))
+            self.db.commit()
+            return cur.rowcount > 0
+
+    def list_facts_with_ids(self, query="", limit=30):
+        """Lists stored user facts with row IDs for the Control Center memory browser."""
+        q = str(query or "").strip().lower()
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, text, origin, created FROM facts ORDER BY created DESC, id DESC"
+            ).fetchall()
+        out = []
+        for row_id, text, origin, created in rows:
+            if q and q not in text.lower():
+                continue
+            out.append({"id": row_id, "content": text, "origin": origin, "created": created})
+            if len(out) >= max(1, int(limit or 30)):
+                break
+        return out
 
     # ------------------------------------------------------------------ prompt context
     def context_for(self, text, now=None, include_facts=True):

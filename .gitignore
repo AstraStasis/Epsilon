@@ -14,26 +14,43 @@ secrets/
 *.env
 epsilon.json
 
-# Runtime state, logs & scratch output
+# Local markdown notes & docs (keep only root README.md)
+*.md
+!/README.md
+
+# Local snapshots & backups
+backups/
+
+# Runtime state, databases, logs & scratch output
 logs/
 generated/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+*.tmp
 memory.json
 reminders.json
 conversation.json
 task_context.json
-*.tmp
-*.log
+duck_state.json
+proactive_state.json
+watchers.json
+learn_queue.json
+episode_buffer.json
+organizer_undo.json
+workflows.json
 
 # Downloaded models, voice clips & vendored dependencies
 models/
 vendor/
 
-# Local snapshots & internal handoff notes
-backups/
-EPSILON_AGENT_HANDOFF.md
+# Build artifacts (Windows Capability Host)
+winhost/bin/
+winhost/obj/
 
 # OS files
 .DS_Store
 Thumbs.db
-memory.db
-episode_buffer.json
